@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>iSquareR 2K27</title>
+<meta name="claude:search" content="Website for iSquareR 2K27, the national-level technical fest of the IETE Student Chapter, GITAM Visakhapatnam. Students browse events, register solo or as a team, pay by UPI and get one QR pass. Admins confirm payments, edit events and sponsors and send certificates; leads scan passes at the entry. Maroon and cream college fest site.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="iSquareR 2K27, the national-level technical fest of the IETE Student Chapter, GITAM Visakhapatnam. See events, register and get your QR pass.">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="img/iete.png">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@500;700;900&family=Red+Hat+Text:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="demo" hidden></div>
+<header id="top"><a class="brand" href="#home" aria-label="iSquareR 2K27 home"><img src="img/logo.png" alt="iSquareR 2K27" width="150" height="42"></a>
+<nav id="nav"><a href="#events">Events</a><a href="#schedule">Schedule</a><a href="#sponsors">Sponsors</a><a href="#mypass">My pass</a></nav></header>
+<main id="app" tabindex="-1"><p class="wait">Loading iSquareR 2K27…</p></main>
+<footer id="foot"></footer>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="print"></div>
+<script src="config.js"></script>
+<script src="lib/qrcode.js"></script>
+<script src="core.js"></script>
+<script src="public.js"></script>
+<script src="staff.js"></script>
+<script src="cert.js"></script>
+<script>start();</script>
+</body>
+</html>
