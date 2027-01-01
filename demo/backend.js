@@ -1,5 +1,5 @@
 /* Made by build.js from google/Code.gs. Used only for the demo. */
-function makeBackend(G) { return (function (SpreadsheetApp, DriveApp, MailApp, CacheService, PropertiesService, LockService, Utilities, ContentService, ScriptApp, Session) {
+function makeBackend(G) { return (function (SpreadsheetApp, DriveApp, MailApp, CacheService, PropertiesService, LockService, Utilities, ContentService, ScriptApp, Session, UrlFetchApp) {
 //---------------------------------------------------------------------
 //
 // QR Code Generator for JavaScript
@@ -2309,34 +2309,47 @@ var TZ = 'Asia/Kolkata';
 var MAX_ADMINS = 2;
 var MAIL_RESERVE = 60;        // emails kept free every day for staff login codes
 var SESSION_HOURS = 12;
+var GITHUB_REPO = 'ieteece-gitam/i2r-website';   // where the fast public copy of the site content is kept
+var VERSION = '5';
 
 var TABLES = {
   Settings: ['key', 'value'],
   Events: ['id', 'code', 'name', 'short', 'description', 'rules', 'date', 'time', 'venue', 'poster', 'fee', 'feePer',
-    'mode', 'minTeam', 'maxTeam', 'seats', 'status', 'questions', 'whatsapp', 'order'],
+    'mode', 'minTeam', 'maxTeam', 'seats', 'status', 'questions', 'whatsapp', 'order', 'closeAt'],
   Registrations: ['regId', 'reqId', 'key', 'eventId', 'created', 'type', 'teamName', 'leaderName', 'leaderEmail', 'phone',
-    'people', 'amount', 'status', 'utr', 'shot', 'submittedAt', 'decidedAt', 'decidedBy', 'receiptNo', 'note', 'answers'],
+    'people', 'amount', 'status', 'utr', 'shot', 'submittedAt', 'decidedAt', 'decidedBy', 'receiptNo', 'note', 'answers', 'orderId', 'payId'],
   Entries: ['entryId', 'regId', 'eventId', 'serial', 'ticket', 'name', 'email', 'phone', 'college', 'roll',
-    'verifiedAt', 'verifiedBy', 'method', 'certId', 'certFile', 'certAt'],
+    'verifiedAt', 'verifiedBy', 'method', 'certId', 'certFile', 'certAt', 'idCard', 'photo'],
   People: ['email', 'token', 'created'],
   Sponsors: ['id', 'name', 'tier', 'logo', 'link', 'order', 'status'],
-  Staff: ['email', 'name', 'role', 'events', 'added'],
+  Staff: ['email', 'name', 'role', 'events', 'added', 'perms'],
+  Feedback: ['id', 'time', 'who', 'eventId', 'stars', 'comment'],
   Files: ['id', 'name', 'access', 'mime', 'link', 'created'],
   Outbox: ['id', 'created', 'to', 'subject', 'type', 'payload', 'status', 'tries', 'error', 'sentAt'],
-  Log: ['time', 'who', 'action', 'target', 'detail']
+  Log: ['time', 'who', 'action', 'target', 'detail', 'id', 'name', 'area', 'changes', 'undo']
 };
+// What a limited admin can be allowed to do. A full admin (role "admin") can do everything.
+var PERMS = ['people', 'payments', 'events', 'gate', 'certs', 'sponsors', 'content', 'message', 'leads', 'history'];
+// Settings that only a full admin may touch, whatever else a person is allowed to do.
+var OWNER_SETTINGS = ['siteOpen', 'closedNote', 'registrationOpen', 'upiId', 'upiName', 'upiQr', 'payMode', 'checkTime', 'confirmHours', 'holdMinutes', 'siteUrl', 'needId', 'remindDay'];
 
 /* ---------- actions: who may call what ---------- */
 var ACTIONS = {
   // everyone
   content: { fn: content_ },
-  register: { fn: register_, lock: true },
-  payInfo: { fn: payInfo_ },
-  submitPayment: { fn: submitPayment_, lock: true },
-  resend: { fn: resend_, lock: true },
-  pass: { fn: pass_ },
-  certCheck: { fn: certCheck_ },
-  file: { fn: publicFile_ },
+  putFile: { fn: putFile_, pub: true },
+  seats: { fn: seats_, pub: true },
+  payOrder: { fn: payOrder_, pub: true },
+  payDone: { fn: payDone_, pub: true },
+  payCheck: { fn: payCheck_, pub: true },
+  register: { fn: register_, lock: true, pub: true },
+  payInfo: { fn: payInfo_, pub: true },
+  submitPayment: { fn: submitPayment_, lock: true, pub: true },
+  resend: { fn: resend_, lock: true, pub: true },
+  pass: { fn: pass_, pub: true },
+  feedback: { fn: feedback_, lock: true, pub: true },
+  certCheck: { fn: certCheck_, pub: true },
+  file: { fn: publicFile_, pub: true },
   loginStart: { fn: loginStart_ },
   loginVerify: { fn: loginVerify_ },
   // leads and admins
@@ -2344,25 +2357,33 @@ var ACTIONS = {
   logout: { fn: logout_, role: 'lead' },
   gateList: { fn: gateList_, role: 'lead' },
   verifyEntry: { fn: verifyEntry_, role: 'lead', lock: true },
+  entryInfo: { fn: entryInfo_, role: 'lead' },
   // admins only
   adminData: { fn: adminData_, role: 'admin' },
   saveSettings: { fn: saveSettings_, role: 'admin', lock: true },
-  saveEvent: { fn: saveEvent_, role: 'admin', lock: true },
-  saveSponsor: { fn: saveSponsor_, role: 'admin', lock: true },
-  saveStaff: { fn: saveStaff_, role: 'admin', lock: true },
-  removeStaff: { fn: removeStaff_, role: 'admin', lock: true },
-  confirmPayments: { fn: confirmPayments_, role: 'admin', lock: true },
-  decide: { fn: decide_, role: 'admin', lock: true },
-  unverify: { fn: unverify_, role: 'admin', lock: true },
-  paperVerify: { fn: paperVerify_, role: 'admin', lock: true },
-  editEntry: { fn: editEntry_, role: 'admin', lock: true },
-  addParticipant: { fn: addParticipant_, role: 'admin', lock: true },
-  upload: { fn: upload_, role: 'admin', lock: true },
-  privateFile: { fn: privateFile_, role: 'admin' },
-  certPrepare: { fn: certPrepare_, role: 'admin', lock: true },
-  certSend: { fn: certSend_, role: 'admin', lock: true },
-  retryMail: { fn: retryMail_, role: 'admin', lock: true },
-  message: { fn: message_, role: 'admin', lock: true }
+  saveEvent: { fn: saveEvent_, role: 'admin', perm: 'events', lock: true },
+  saveSponsor: { fn: saveSponsor_, role: 'admin', perm: 'sponsors', lock: true },
+  saveStaff: { fn: saveStaff_, role: 'admin', perm: 'leads', lock: true },
+  removeStaff: { fn: removeStaff_, role: 'admin', perm: 'leads', lock: true },
+  confirmPayments: { fn: confirmPayments_, role: 'admin', perm: 'payments', lock: true },
+  decide: { fn: decide_, role: 'admin', perm: 'people payments', lock: true },
+  unverify: { fn: unverify_, role: 'admin', perm: 'gate', lock: true },
+  paperVerify: { fn: paperVerify_, role: 'admin', perm: 'gate', lock: true },
+  editEntry: { fn: editEntry_, role: 'admin', perm: 'people', lock: true },
+  setPhoto: { fn: setPhoto_, role: 'admin', perm: 'people', lock: true },
+  addParticipant: { fn: addParticipant_, role: 'admin', perm: 'people', lock: true },
+  upload: { fn: upload_, role: 'admin', perm: 'content events sponsors certs', lock: true },
+  privateFile: { fn: privateFile_, role: 'admin', perm: 'people payments' },
+  certPrepare: { fn: certPrepare_, role: 'admin', perm: 'certs', lock: true },
+  certSend: { fn: certSend_, role: 'admin', perm: 'certs', lock: true },
+  retryMail: { fn: retryMail_, role: 'admin', perm: 'message people payments certs', lock: true },
+  message: { fn: message_, role: 'admin', perm: 'message', lock: true },
+  publishNow: { fn: function () { return publish_(true); }, role: 'admin' },
+  clearTests: { fn: clearTests_, role: 'admin', owner: true, lock: true },
+  history: { fn: history_, role: 'admin', perm: 'history' },
+  restore: { fn: restore_, role: 'admin', owner: true, lock: true },
+  note: { fn: note_, role: 'admin', lock: true },
+  deletePhotos: { fn: deletePhotos_, role: 'admin', owner: true }
 };
 
 function doGet() {
@@ -2372,7 +2393,10 @@ function doGet() {
 function doPost(e) {
   var out;
   try {
-    out = { ok: true, data: route_(JSON.parse(e.postData.contents)) };
+    if (prop_('VERSION') !== VERSION) fail_('The website is being updated. Admin: open Google Apps Script, choose "setup" and press Run.', 'SETUP');
+    var req = JSON.parse(e.postData.contents);
+    out = { ok: true, data: route_(req) };
+    if (req.sync) out.all = adminData_({}, auth_(req.token, 'admin'));   // saves the admin page a second trip
   } catch (err) {
     var known = err && err.user;
     if (!known) console.error(err && err.stack || err);
@@ -2386,13 +2410,14 @@ function route_(req) {
   var a = Object.prototype.hasOwnProperty.call(ACTIONS, req.action) ? ACTIONS[req.action] : null;
   if (!a) fail_('Unknown request.');
   var user = null;
-  if (a.role) user = auth_(req.token, a.role);
+  if (a.role) user = allowed_(req.token, a);
+  if (a.pub && settings_().siteOpen !== 'yes' && !isAdmin_(req.token)) fail_('The website is not open yet. Please come back soon.', 'CLOSED');
   if (!a.lock) return a.fn(req.data || {}, user, req);
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(25000)) fail_('Many people are registering right now. Please try again.', 'BUSY');
+  if (!lock.tryLock(8000)) fail_('Many people are registering at this moment. Please try again in a minute.', 'BUSY');
   try {
     MEMO = {};
-    if (a.role) user = auth_(req.token, a.role);
+    if (a.role) user = allowed_(req.token, a);
     return a.fn(req.data || {}, user, req);
   } finally {
     SpreadsheetApp.flush();
@@ -2434,6 +2459,8 @@ function insert_(name, list) {
   if (!list.length) return;
   var t = table_(name), start = t.last + 1;
   var vals = list.map(function (o) { return t.head.map(function (h) { return cell_(o[h]); }); });
+  var need = start + vals.length - 1 - t.sh.getMaxRows();     // a new sheet has only 1000 rows
+  if (need > 0) t.sh.insertRowsAfter(t.sh.getMaxRows(), need + 500);
   t.sh.getRange(start, 1, vals.length, t.head.length).setNumberFormat('@').setValues(vals);
   list.forEach(function (o, i) {
     var r = { _row: start + i };
@@ -2494,14 +2521,86 @@ function limit_(key, max, seconds, msg) {
   if (n >= max) fail_(msg || 'Too many tries. Please wait a few minutes.', 'LIMIT');
   c.put('lim_' + key, String(n + 1), seconds);
 }
-function log_(who, action, target, detail) {
-  insert_('Log', [{ time: now_(), who: who, action: action, target: target, detail: detail || '' }]);
+function allowed_(token, a) {
+  var user = auth_(token, a.role);
+  if (a.owner && user.role !== 'admin') fail_('Only a full admin can do this.', 'ROLE');
+  if (a.perm && !can_(user, a.perm)) fail_('You were not given access to this. Ask a full admin.', 'ROLE');
+  return user;
+}
+function can_(user, any) { return user.role === 'admin' || any.split(' ').some(function (p) { return user.role === 'limited' && (user.perms || '').split(',').indexOf(p) >= 0; }); }
+
+/* ---------- history: who did what, from what to what ---------- */
+function log_(who, action, target, detail, more) {
+  var st = find_('Staff', 'email', who), a = String(action), undo = more && more.undo ? JSON.stringify(more.undo) : '';
+  insert_('Log', [{
+    time: now_(), who: who, action: a, target: target, detail: detail || '', id: uid_().slice(0, 12), name: st ? st.name : who,
+    area: /login|logged/i.test(a) ? 'Logins' : /payment|razorpay/i.test(a) ? 'Payments' : /certificate/i.test(a) ? 'Certificates' : /entry|paper/i.test(a) ? 'Entry' : /event/i.test(a) ? 'Events' : /sponsor/i.test(a) ? 'Sponsors' : /staff/i.test(a) ? 'Staff' : /message/i.test(a) ? 'Messages' : /setting|website|file/i.test(a) ? 'Website' : /download/i.test(a) ? 'Downloads' : 'Registrations',
+    changes: more && more.changes && more.changes.length ? JSON.stringify(more.changes.slice(0, 60)).slice(0, 45000) : '', undo: undo.length < 45000 ? undo : ''
+  }]);
+}
+var NAMES = {
+  festName: 'Fest name', tagline: 'Tagline', intro: 'Line under the logo', about: 'About the fest', startDate: 'First day', endDate: 'Last day', venue: 'Venue', notice: 'Notice', registrationOpen: 'Registration for all events', siteUrl: 'Website link',
+  siteOpen: 'Website open', closedNote: 'Words while closed', colorMain: 'Main colour', colorLight: 'Light colour', colorAccent: 'Highlight colour', upiId: 'UPI ID', upiName: 'UPI name', upiQr: 'UPI QR picture', holdMinutes: 'Seat hold (minutes)', checkTime: 'Payment check time', confirmHours: 'Confirm within (hours)',
+  refundPolicy: 'Refund rules', privacy: 'Privacy', contactEmail: 'Contact email', instagram: 'Instagram', facebook: 'Facebook', brochure: 'Student brochure', sponsorBrochure: 'Sponsorship brochure', stats: 'Numbers', schedule: 'Schedule', needId: 'Ask for ID card', people: 'Team', faq: 'Questions', gallery: 'Photos', winners: 'Winners', certs: 'Certificate design', words: 'Page words and pictures', payMode: 'Payment method', remindDay: 'Day-before reminder',
+  name: 'Name', short: 'Short line', description: 'About', rules: 'Rules', date: 'Date', time: 'Time', poster: 'Poster', fee: 'Fee', feePer: 'Fee is per', mode: 'Who can join', minTeam: 'Smallest team', maxTeam: 'Largest team', seats: 'Seats', status: 'Status', questions: 'Form questions', whatsapp: 'WhatsApp link', order: 'Position', code: 'Ticket code', closeAt: 'Registration closes', tier: 'Type', logo: 'Logo', link: 'Website', role: 'Role', events: 'Events', perms: 'Access', email: 'Email', college: 'College', roll: 'Registration number', phone: 'Phone'
+};
+function plain_(v, other) {                                   // what a person can read: pictures become words
+  v = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  if (/^(img|files)\/|^[\w\-]{25,}$/.test(v)) return other ? 'new file' : 'old file';
+  return v.length > 400 ? v.slice(0, 400) + '…' : v;
+}
+function diff_(label, a, b) {
+  var x = typeof a === 'string' && /^[\[{]/.test(a) ? json_(a, a) : a, y = typeof b === 'string' && /^[\[{]/.test(b) ? json_(b, b) : b, out = [];
+  if (Array.isArray(x) && Array.isArray(y)) {
+    var id = function (r) { return String(r.name || r.title || r.q || r.caption || r.label || r.value || r.image || ''); }, line = function (r) { return plain_(Object.keys(r).map(function (k) { return plain_(r[k], true); }).filter(String).join(', ')); };
+    var old = {}, now = {}; x.forEach(function (r) { old[id(r)] = r; }); y.forEach(function (r) { now[id(r)] = r; });
+    y.forEach(function (r) { var o = old[id(r)]; if (!o) out.push({ f: label + ': added', a: '', b: line(r) }); else for (var k in Object.assign({}, o, r)) if (JSON.stringify(o[k] || '') !== JSON.stringify(r[k] || '')) out.push({ f: label + ': ' + id(r) + ', ' + (NAMES[k] || k).toLowerCase(), a: plain_(o[k]), b: plain_(r[k], true) }); });
+    x.forEach(function (r) { if (!now[id(r)]) out.push({ f: label + ': removed', a: line(r), b: '' }); });
+    if (!out.length && JSON.stringify(x) !== JSON.stringify(y)) out.push({ f: label, a: '', b: 'order changed' });
+    return out;
+  }
+  if (x && y && typeof x === 'object' && typeof y === 'object') { for (var k in Object.assign({}, x, y)) if (JSON.stringify(x[k] || '') !== JSON.stringify(y[k] || '')) out.push({ f: label + ': ' + (NAMES[k] || k.replace(/^img/, 'picture ').replace(/([A-Z])/g, ' $1').toLowerCase()), a: plain_(x[k]) || 'original', b: plain_(y[k], true) || 'original' }); return out; }
+  return String(a || '') === String(b || '') ? [] : [{ f: label, a: plain_(a), b: plain_(b, true) }];
+}
+function diffRow_(old, now, keys) { return keys.reduce(function (l, k) { return l.concat(diff_(NAMES[k] || k, old ? old[k] : '', now[k])); }, []); }
+function history_(d) {
+  var q = String(d.q || '').toLowerCase(), from = String(d.day || ''), list = rows_('Log'), out = [], who = {};
+  for (var i = list.length - 1; i >= 0; i--) {
+    var l = list[i], n = l.name || l.who; who[l.who] = n;
+    if (out.length >= Number(d.max || 150)) continue;
+    if (d.who && l.who !== d.who) continue;
+    if (d.area ? l.area !== d.area : l.area === 'Logins' || l.action === 'Entry verified') continue;   // the busy ones only when asked for
+    if (from && Utilities.formatDate(new Date(l.time), TZ, 'yyyy-MM-dd') !== from) continue;
+    if (q && [l.action, l.target, l.detail, l.changes, n].join(' ').toLowerCase().indexOf(q) < 0) continue;
+    out.push({ id: l.id, time: l.time, who: l.who, name: n, action: l.action, target: l.target, detail: l.detail, area: l.area, changes: json_(l.changes, []), undo: !!l.undo });
+  }
+  return { rows: out, people: Object.keys(who).map(function (w) { return [w, who[w]]; }) };
+}
+function restore_(d, user) {                                  // puts the old value back, and that is written in the history too
+  var l = d.id ? find_('Log', 'id', d.id) : null, u = l ? json_(l.undo, null) : null;
+  if (!u) fail_('This change cannot be put back from here.');
+  MEMO.why = 'Put back a change by ' + (l.name || l.who);
+  if (u.kind === 'setting') saveSettings_({ settings: u.values }, user);
+  else if (u.kind === 'event') { var e = u.row; e.questions = json_(e.questions, []); e.id = u.id; saveEvent_({ event: e }, user); }
+  else if (u.kind === 'sponsor') { u.row.id = u.id; saveSponsor_({ sponsor: u.row }, user); }
+  return {};
+}
+function note_(d, user) { log_(user.email, 'Downloaded ' + text_(d.what, 80, 'File', true), text_(d.target, 80, 'Target'), ''); return {}; }
+function tellOwners_(title, text) { admins_().forEach(function (a) { mail_(a, title, 'note', { title: title, text: text }); }); }
+function digest_(today) {                                     // every evening: what was changed today, so nothing stays unnoticed
+  var by = {}, n = 0;
+  rows_('Log').forEach(function (l) {
+    if (Utilities.formatDate(new Date(l.time), TZ, 'yyyy-MM-dd') !== today || l.area === 'Logins' || l.area === 'Entry' || l.action === 'File uploaded' || l.who === 'Razorpay') return;
+    var c = json_(l.changes, []), name = l.name || l.who; n++;
+    (by[name] = by[name] || []).push('• ' + Utilities.formatDate(new Date(l.time), TZ, 'HH:mm') + ' ' + l.action + ': ' + l.target + (c.length ? ' (' + c.slice(0, 4).map(function (x) { return x.f + ': "' + String(x.a).slice(0, 60) + '" to "' + String(x.b).slice(0, 60) + '"'; }).join('; ') + (c.length > 4 ? '; and ' + (c.length - 4) + ' more' : '') + ')' : ''));
+  });
+  if (n) tellOwners_(n + ' changes on the website today', Object.keys(by).map(function (k) { return k + '\n' + by[k].slice(0, 40).join('\n') + (by[k].length > 40 ? '\n• and ' + (by[k].length - 40) + ' more' : ''); }).join('\n\n') + '\n\nSee everything in Admin, History.');
 }
 function maxNum_(name, key, re) {
   return rows_(name).reduce(function (m, r) { var x = re.exec(r[key]); return x ? Math.max(m, Number(x[1])) : m; }, 0);
 }
 function pad_(n, w) { n = String(n); while (n.length < w) n = '0' + n; return n; }
-function changed_() { CacheService.getScriptCache().remove('content'); }
+function changed_(kind) { CacheService.getScriptCache().remove('content'); prop_(kind === 'seats' ? 'DIRTY_SEATS' : 'DIRTY', '1'); }
 
 /* ---------- settings ---------- */
 var DEFAULTS = {
@@ -2510,14 +2609,27 @@ var DEFAULTS = {
   about: 'iSquareR brings students from GITAM and other colleges together to build, compete and learn. It is run by the IETE Student Chapter and the Department of EECE, with projects, robots, research papers, art, workshops and guest lectures over two days.',
   startDate: '', endDate: '', venue: 'GITAM (Deemed to be University), Visakhapatnam', notice: '',
   registrationOpen: 'yes', siteUrl: '',
+  siteOpen: 'yes', closedNote: 'The website is opening soon. Watch this space.',
+  colorMain: '#5a1033', colorLight: '#fbeed6', colorAccent: '#ff9a62',
   upiId: '', upiName: 'IETE Student Chapter GITAM', upiQr: '',
   holdMinutes: '60', checkTime: '18:00', confirmHours: '24',
   refundPolicy: 'Fees are refunded only if an event is cancelled, or if a payment was made twice. Write to us with your registration number.',
-  privacy: 'We use your details only to run iSquareR: registration, entry, certificates and messages about your events. Event leads can see your name, college and team at the entry. We do not sell your details.',
+  privacy: 'We use your details only to run iSquareR: registration, entry, certificates and messages about your events. Your college ID card photo is used only to check that the right person is entering. Only the admins and the leads of your event can see it, and we delete ID card photos after the fest. We do not sell your details.',
   contactEmail: 'iete.ece@gitam.in', instagram: 'https://www.instagram.com/iete_gitam', facebook: 'https://www.facebook.com/IETEGU',
   brochure: '', sponsorBrochure: 'files/iSquareR-2K27-sponsorship-brochure.pdf',
   stats: '[{"value":"420","label":"entries in 2K24"},{"value":"120","label":"entries from other colleges"},{"value":"64","label":"teams in Tech Expo"},{"value":"143","label":"workshop seats filled"}]',
-  schedule: '[]', contacts: '[]',
+  schedule: '[]', contacts: '[]', needId: 'yes', words: '{}', payMode: 'manual', winners: '[]', remindDay: 'no',
+  people: JSON.stringify([
+    ['Leadership', 'Prof. P. Bharani Chandra Kumar', 'Chair. Director, GITAM School of Core Engineering'],
+    ['Leadership', 'Dr. Amanapu Ch. Sudhir', 'Co-Chair. HoD, Department of EECE'],
+    ['Faculty co-ordinators', 'Dr. P. Raju', 'Assistant Professor, EECE'],
+    ['Faculty co-ordinators', 'Mr. N.V.S.V. Vijay Kumar', 'Assistant Professor, EECE'],
+    ['Faculty co-ordinators', 'Dr. S. Saradha Rani', 'Assistant Professor, EECE'],
+    ['Student co-ordinators', 'Anjali Reddy', 'President'], ['Student co-ordinators', 'Dushyanth', 'Vice President'],
+    ['Student co-ordinators', 'Dheeraj', 'Secretary'], ['Student co-ordinators', 'Shruthi', 'Joint Secretary'],
+    ['Student co-ordinators', 'Rohith', 'Treasurer'], ['Student co-ordinators', 'Shashank', 'Joint Treasurer'],
+    ['Student co-ordinators', 'Krishna Murthy', 'Program Co-ordinator']
+  ].map(function (p) { return { group: p[0], name: p[1], role: p[2] }; })),
   faq: '[{"q":"Do I need a separate pass for each event?","a":"No. You get one QR pass. It shows every event you registered for, and each event is verified separately at its entry."},{"q":"When is my payment confirmed?","a":"Our team checks payments by hand every day. Your pass is emailed after that."},{"q":"Who gets the certificate?","a":"Everyone who was verified at the event entry. Type your name exactly as you want it printed."},{"q":"Does every team member need an email?","a":"Yes. Every member gets their own QR pass and certificate by email."}]',
   gallery: '[{"image":"img/g2.jpg","caption":"Guest lectures"},{"image":"img/g5.jpg","caption":"Flash mob day"},{"image":"img/g4.jpg","caption":"Felicitation"},{"image":"img/g7.jpg","caption":"Engineers Premier League champions"},{"image":"img/g3.jpg","caption":"Dignitaries on stage"},{"image":"img/g6.jpg","caption":"Flash mob"}]',
   certs: '{}'
@@ -2538,23 +2650,41 @@ function holds_(r) {
 function used_(eventId) {
   return rows_('Registrations').filter(function (r) { return r.eventId === eventId && holds_(r); }).length;
 }
-function content_() {
+// While the site is closed, visitors get only the "opening soon" words. Events and sponsors are not even sent to them.
+function content_(d, user, req) {
+  var all = fullContent_(), s = all.settings;
+  if (s.siteOpen === 'yes') return all;
+  if (isAdmin_(req.token)) { all.preview = true; return all; }
+  return closedView_(s);
+}
+function closedView_(s) {
+  var o = {};
+  ['festName', 'tagline', 'closedNote', 'contactEmail', 'instagram', 'facebook', 'colorMain', 'colorLight', 'colorAccent'].forEach(function (k) { o[k] = s[k]; });
+  return { closed: true, settings: o, events: [], sponsors: [], links: {}, canPay: false };
+}
+function isAdmin_(token) {
+  if (!token) return false;
+  try { auth_(token, 'admin'); return true; } catch (e) { if (!e.user) throw e; return false; }
+}
+function fullContent_() {
   var cache = CacheService.getScriptCache(), hit = cache.get('content');
   if (hit) return JSON.parse(hit);
   var s = settings_(), pub = {};
   for (var k in s) if (PRIVATE_SETTINGS.indexOf(k) < 0) pub[k] = s[k];
   var data = {
-    settings: pub, canPay: !!(s.upiId || s.upiQr),
+    settings: pub, online: online_(), canPay: online_() || !!(s.upiId || s.upiQr),
     events: rows_('Events').filter(function (e) { return e.status !== 'hidden'; }).map(function (e) {
       var o = clean_(e); delete o.whatsapp;
       o.left = e.seats ? Math.max(0, Number(e.seats) - used_(e.id)) : null;
       return o;
     }),
     sponsors: rows_('Sponsors').filter(function (x) { return x.status !== 'hidden'; }).map(clean_),
+    joined: rows_('Registrations').reduce(function (t, r) { return t + (r.status === 'confirmed' ? Number(r.people) : 0); }, 0),
     links: links_()
   };
+  if (data.joined < 30) data.joined = 0;                      // a small number would only look empty
   var str = JSON.stringify(data);
-  try { cache.put('content', str, 60); } catch (e) { /* too large to cache: still fine */ }
+  try { cache.put('content', str, 120); } catch (e) { /* too large to cache: still fine */ }
   return data;
 }
 function links_() {
@@ -2570,7 +2700,8 @@ function person_(m, i, byAdmin) {
     email: email_(m.email, who + 'email'),
     phone: m.phone || (i === 0 && !byAdmin) ? phone_(m.phone, who + 'phone number') : '',
     college: text_(m.college, 120, who + 'college', true),
-    roll: text_(m.roll, 40, who + 'roll number')
+    roll: text_(m.roll, 40, who + 'registration number', !byAdmin),
+    idCard: byAdmin ? '' : openToken_(m.idCard, 'id', who + 'college ID card', settings_().needId === 'yes')
   };
 }
 function team_(ev, members) {
@@ -2587,6 +2718,7 @@ function team_(ev, members) {
   });
   return list;
 }
+function over_(ev) { return !!ev.closeAt && Date.now() > new Date(ev.closeAt + ':00+05:30').getTime(); }
 function alreadyIn_(eventId, emails, exceptReg, statuses) {
   var regs = {}; rows_('Registrations').forEach(function (r) { if (r.eventId === eventId) regs[r.regId] = r; });
   var hit = rows_('Entries').filter(function (en) {
@@ -2603,7 +2735,7 @@ function register_(d) {
   if (old) return regView_(old, true);                       // same click sent twice
   var s = settings_(), ev = find_('Events', 'id', d.eventId);
   if (!ev || ev.status === 'hidden') fail_('This event was not found.');
-  if (s.registrationOpen !== 'yes' || ev.status !== 'open') fail_('Registration for this event is not open.');
+  if (s.registrationOpen !== 'yes' || ev.status !== 'open' || over_(ev)) fail_('Registration for this event is not open.');
   var people = team_(ev, d.members), emails = people.map(function (p) { return p.email; });
   var teamName = people.length > 1 ? text_(d.teamName, 60, 'Team name', true) : '';
   var answers = {};
@@ -2618,7 +2750,7 @@ function register_(d) {
   var dup = alreadyIn_(ev.id, emails, null, ['confirmed', 'submitted']);
   if (dup) fail_(dup + ' is already registered for ' + ev.name + '.', 'DUP');
   var amount = amount_(ev, people.length);
-  if (amount > 0 && !s.upiId && !s.upiQr) fail_('Payment is not ready yet. Please try again later.');
+  if (amount > 0 && !online_() && !s.upiId && !s.upiQr) fail_('Payment is not ready yet. Please try again later.');
   // an older unpaid try by the same person gives its seat back
   rows_('Registrations').forEach(function (r) {
     if (r.eventId === ev.id && r.status === 'unpaid' && r.leaderEmail === people[0].email && r.phone === people[0].phone)
@@ -2627,7 +2759,7 @@ function register_(d) {
   if (ev.seats && used_(ev.id) >= Number(ev.seats)) fail_('Sorry, all seats for ' + ev.name + ' are taken.', 'FULL');
   var reg = saveReg_(ev, people, { reqId: reqId, teamName: teamName, answers: answers, amount: amount });
   if (amount === 0) confirm_(reg, 'website', 'Free event');
-  changed_();
+  changed_('seats');
   return regView_(reg, true);
 }
 function saveReg_(ev, people, o) {
@@ -2639,7 +2771,7 @@ function saveReg_(ev, people, o) {
   };
   insert_('Registrations', [reg]);
   insert_('Entries', people.map(function (p, i) {
-    return { entryId: reg.regId + '-' + (i + 1), regId: reg.regId, eventId: ev.id, name: p.name, email: p.email, phone: p.phone, college: p.college, roll: p.roll };
+    return { entryId: reg.regId + '-' + (i + 1), regId: reg.regId, eventId: ev.id, name: p.name, email: p.email, phone: p.phone, college: p.college, roll: p.roll, idCard: p.idCard, photo: p.photo };
   }));
   return find_('Registrations', 'regId', reg.regId);
 }
@@ -2649,6 +2781,7 @@ function regView_(r, withKey) {
     regId: r.regId, key: withKey ? r.key : undefined, event: ev.name, eventId: r.eventId, teamName: r.teamName, name: r.leaderName,
     people: Number(r.people), amount: Number(r.amount), status: r.status, utr: r.utr, note: r.status === 'rejected' ? r.note : '',
     whatsapp: r.status === 'confirmed' ? ev.whatsapp : '',
+    online: online_() && r.status !== 'submitted', tried: !!r.orderId, payId: r.payId,
     upi: { id: s.upiId, name: s.upiName, qr: s.upiQr }, checkTime: s.checkTime, confirmHours: s.confirmHours,
     holdUntil: r.status === 'unpaid' ? new Date(new Date(r.created).getTime() + Number(s.holdMinutes) * 60000).toISOString() : ''
   };
@@ -2669,8 +2802,7 @@ function submitPayment_(d) {
   limit_('utr_' + r.regId, 8, 3600);
   var same = rows_('Registrations').filter(function (x) { return x.utr === utr && x.regId !== r.regId && x.status !== 'rejected'; })[0];
   if (same) fail_('This transaction ID was already used for another registration. Please check the number, or write to us.', 'UTR_USED');
-  var shot = r.shot;
-  if (d.shot) shot = saveFile_(d.shot, 'payment-' + r.regId + '.jpg', 'private', ['image/jpeg', 'image/png'], 3);
+  var shot = openToken_(d.shot, 'pay', 'The payment screenshot', true);
   // Money may already be paid, so never refuse here. Tell the admin instead.
   var ev = find_('Events', 'id', r.eventId), warn = [];
   if (ev.seats && !holds_(r) && used_(ev.id) >= Number(ev.seats)) warn.push('Seats are full: paid after the hold time');
@@ -2679,7 +2811,7 @@ function submitPayment_(d) {
   if (dup) warn.push(dup + ' is also in another registration for this event');
   update_('Registrations', r, { utr: utr, shot: shot, status: 'submitted', submittedAt: now_(), note: warn.join('. ') });
   mail_(r.leaderEmail, 'Payment details received – ' + ev.name + ' (' + r.regId + ')', 'received', { regId: r.regId });
-  changed_();
+  changed_('seats');
   return regView_(r, true);
 }
 
@@ -2704,11 +2836,19 @@ function pass_(d) {
   return {
     token: p.token, name: list.length ? list[0].entry.name : '', events: list.map(function (x) {
       return {
-        event: x.event.name, date: x.event.date, time: x.event.time, venue: x.event.venue, ticket: x.entry.ticket, team: x.reg.teamName,
+        id: x.event.id, event: x.event.name, date: x.event.date, time: x.event.time, venue: x.event.venue, ticket: x.entry.ticket, team: x.reg.teamName,
         status: x.reg.status, verified: x.entry.verifiedAt, certId: x.entry.certAt ? x.entry.certId : '', whatsapp: x.reg.status === 'confirmed' ? x.event.whatsapp : ''
       };
     })
   };
+}
+function feedback_(d) {
+  var p = find_('People', 'token', String(d.token || '').toUpperCase()), stars = int_(d.stars, 1, 5, 'Stars');
+  var x = p && d.token ? myEntries_(p.email).filter(function (y) { return y.entry.eventId === d.eventId && y.entry.verifiedAt; })[0] : null;
+  if (!x) fail_('You can rate an event after you have entered it.');
+  var who = sha_(p.token + d.eventId).slice(0, 16), old = find_('Feedback', 'who', who), o = { time: now_(), who: who, eventId: d.eventId, stars: stars, comment: text_(d.comment, 600, 'Comment') };
+  if (old) update_('Feedback', old, o); else { o.id = uid_().slice(0, 10); insert_('Feedback', [o]); }
+  return {};
 }
 function certCheck_(d) {
   var e = d.id ? find_('Entries', 'certId', String(d.id).toUpperCase()) : null;
@@ -2745,7 +2885,7 @@ function confirmPayments_(d, user) {
       done.push(id);
     } catch (e) { if (!e.user) throw e; errors.push(e.message); }
   });
-  changed_();
+  changed_('seats');
   return { done: done, errors: errors };
 }
 function decide_(d, user) {
@@ -2754,31 +2894,48 @@ function decide_(d, user) {
   var reason = text_(d.reason, 300, 'Reason', true);
   var allowed = { rejected: ['submitted'], refunded: ['confirmed', 'submitted', 'rejected'], cancelled: ['confirmed', 'unpaid', 'submitted', 'rejected'] }[d.status];
   if (!allowed || allowed.indexOf(r.status) < 0) fail_('This cannot be done while the status is ' + r.status + '.');
+  if (!can_(user, d.status === 'cancelled' ? 'people payments' : 'payments')) fail_('Only people with access to Payments can do this.', 'ROLE');
+  var was = r.status;
   update_('Registrations', r, { status: d.status, note: reason, decidedAt: now_(), decidedBy: user.email });
   var ev = find_('Events', 'id', r.eventId);
   mail_(r.leaderEmail, ({ rejected: 'Please check your payment details', refunded: 'Refund update', cancelled: 'Registration cancelled' })[d.status] + ' – ' + ev.name + ' (' + r.regId + ')', d.status, { regId: r.regId });
-  log_(user.email, 'Registration ' + d.status, r.regId, reason);
-  changed_();
+  log_(user.email, 'Registration ' + d.status, r.regId + ' ' + r.leaderName, reason, { changes: [{ f: 'Status', a: was, b: d.status }] });
+  changed_('seats');
   return {};
 }
 function addParticipant_(d, user) {
   var ev = find_('Events', 'id', d.eventId);
   if (!ev) fail_('Choose an event.');
   var p = person_(d, 0, true), amount = int_(d.amount || 0, 0, 100000, 'Amount received');
-  var how = text_(d.how, 100, 'How they paid', amount > 0);
+  var how = text_(d.how, 100, 'How they paid', amount > 0), utr = String(d.utr || '').replace(/\s/g, '');
+  if (utr && !/^\d{12}$/.test(utr)) fail_('The UTR must be 12 digits. Leave it empty for cash.');
+  if (utr && rows_('Registrations').some(function (x) { return x.utr === utr && x.status !== 'rejected'; })) fail_('This UTR was already used for another registration.');
+  p.idCard = openToken_(d.idCard, 'id', 'ID card photo', false); p.photo = openToken_(d.photo, 'id', 'Student photo', false);
   if (ev.seats && used_(ev.id) >= Number(ev.seats) && !d.force) fail_('All seats are taken. Tick "add even if full" to continue.');
   var dup = alreadyIn_(ev.id, [p.email], null, ['confirmed', 'submitted']);
   if (dup) fail_(dup + ' is already registered for ' + ev.name + '.');
-  var r = saveReg_(ev, [p], { reqId: uid_(), teamName: '', amount: amount });
+  var r = saveReg_(ev, [p], { reqId: uid_(), teamName: text_(d.teamName, 60, 'Team name'), amount: amount });
+  if (utr) update_('Registrations', r, { utr: utr });
   confirm_(r, user.email, 'Added by admin. ' + how);
+  var en = find_('Entries', 'regId', r.regId);
+  if (d.enter) { update_('Entries', en, { verifiedAt: now_(), verifiedBy: user.email, method: 'desk' }); log_(user.email, 'Entry verified', en.entryId, en.ticket + ' ' + en.name + ' (desk)'); }
   log_(user.email, 'Participant added', r.regId, p.name + ', Rs ' + amount + ' ' + how);
-  changed_();
-  return { regId: r.regId };
+  changed_('seats');
+  return { regId: r.regId, ticket: en.ticket, serial: en.serial, name: en.name };
+}
+// A photo added or replaced by an admin: the upload failed, or the person came straight to the desk.
+function setPhoto_(d, user) {
+  var e = find_('Entries', 'entryId', d.entryId), what = d.what === 'photo' ? 'photo' : 'idCard', o = {};
+  if (!e) fail_('Entry not found.');
+  o[what] = openToken_(d.ticket, 'id', 'The photo', true);
+  update_('Entries', e, o);
+  log_(user.email, what === 'photo' ? 'Student photo added' : 'ID card photo added', e.entryId, e.name);
+  return {};
 }
 
 /* ---------- entry gate ---------- */
 function canGate_(user, eventId) {
-  if (user.role !== 'admin' && user.events.split(',').indexOf(eventId) < 0) fail_('This event is not assigned to you.', 'ROLE');
+  if (!can_(user, 'gate') && user.events.split(',').indexOf(eventId) < 0) fail_('This event is not assigned to you.', 'ROLE');
 }
 function gateList_(d, user) {
   canGate_(user, d.eventId);
@@ -2788,7 +2945,7 @@ function gateList_(d, user) {
   return rows_('Entries').filter(function (e) { return regs[e.regId]; }).map(function (e) {
     return {
       id: e.entryId, h: sha_(tokens[e.email] || uid_()).slice(0, 24), serial: Number(e.serial), ticket: e.ticket, name: e.name, college: e.college,
-      team: regs[e.regId].teamName, paid: Number(regs[e.regId].amount) > 0, at: e.verifiedAt, by: staffName_(e.verifiedBy)
+      team: regs[e.regId].teamName, roll: e.roll, paid: Number(regs[e.regId].amount) > 0, at: e.verifiedAt, by: staffName_(e.verifiedBy)
     };
   });
 }
@@ -2832,15 +2989,16 @@ function editEntry_(d, user) {
   var e = find_('Entries', 'entryId', d.entryId);
   if (!e) fail_('Entry not found.');
   var name = text_(d.name, 80, 'Name', true), em = email_(d.email), college = text_(d.college, 120, 'College', true);
-  var before = e.name + ' / ' + e.email + ' / ' + e.college;
+  var roll = text_(d.roll, 40, 'Registration number'), phone = d.phone ? phone_(d.phone) : '';
+  var before = clean_(e);
   if (em !== e.email) {
     if (alreadyIn_(e.eventId, [em], null, ['confirmed', 'submitted'])) fail_(em + ' is already registered for this event.');
     if (e.serial && !find_('People', 'email', em)) insert_('People', [{ email: em, token: uid_().toUpperCase(), created: now_() }]);
   }
   var moved = em !== e.email && e.serial;
-  update_('Entries', e, { name: name, email: em, college: college });
+  update_('Entries', e, { name: name, email: em, college: college, roll: roll, phone: phone });
   if (moved) mail_(em, 'Your iSquareR 2K27 pass', 'pass', { email: em });
-  log_(user.email, 'Participant edited', e.entryId, before + ' -> ' + name + ' / ' + em + ' / ' + college);
+  log_(user.email, 'Participant edited', (e.ticket || e.entryId) + ' ' + name, '', { changes: diffRow_(before, e, ['name', 'email', 'college', 'roll', 'phone']) });
   return {};
 }
 
@@ -2880,22 +3038,27 @@ function certSend_(d, user) {
 
 /* ---------- admin: content ---------- */
 function adminData_(d, user) {
-  var s = settings_();
+  var s = settings_(), full = can_(user, 'people payments'), some = full || can_(user, 'gate certs message'), n = {}, c = 0;
   return {
-    me: user, settings: s, events: rows_('Events').map(clean_), sponsors: rows_('Sponsors').map(clean_), staff: rows_('Staff').map(clean_), links: links_(),
-    regs: rows_('Registrations').map(function (r) { var o = clean_(r); delete o.key; delete o.reqId; return o; }),
-    entries: rows_('Entries').map(clean_),
-    mail: rows_('Outbox').filter(function (m) { return m.status !== 'sent' && m.status !== 'skipped'; }).map(function (m) { return { id: m.id, to: m.to, subject: m.subject, status: m.status, error: m.error, created: m.created }; }),
+    me: user, settings: s, events: rows_('Events').map(clean_), sponsors: rows_('Sponsors').map(clean_), links: links_(),
+    staff: can_(user, 'leads') ? rows_('Staff').map(clean_) : [], joined: rows_('Registrations').reduce(function (t, r) { return t + (r.status === 'confirmed' ? Number(r.people) : 0); }, 0),
+    regs: !some ? [] : rows_('Registrations').map(function (r) { var o = clean_(r); delete o.key; delete o.reqId; return full ? o : { regId: o.regId, eventId: o.eventId, status: o.status, amount: o.amount, people: o.people, teamName: o.teamName, created: o.created, submittedAt: o.submittedAt }; }),
+    entries: !some ? [] : rows_('Entries').map(function (e) { var o = clean_(e); if (full) return o; if (!can_(user, 'certs')) o.email = n[o.email] = n[o.email] || 'p' + (++c); ['phone', 'idCard', 'photo', 'certFile'].forEach(function (k) { delete o[k]; }); return o; }),
+    feedback: rows_('Feedback').slice(-400).map(function (f) { return { eventId: f.eventId, stars: f.stars, comment: f.comment, time: f.time }; }),
+    mail: !full && !can_(user, 'message certs') ? [] : rows_('Outbox').filter(function (m) { return m.status !== 'sent' && m.status !== 'skipped'; }).map(function (m) { return { id: m.id, to: m.to, subject: m.subject, status: m.status, error: m.error, created: m.created }; }),
     mailSent: rows_('Outbox').filter(function (m) { return m.status === 'sent'; }).length,
     mailLeft: MailApp.getRemainingDailyQuota(),
-    log: rows_('Log').slice(-200).reverse().map(clean_), lastTick: prop_('LAST_TICK') || '', lastBackup: prop_('LAST_BACKUP') || '',
-    sheetUrl: book_().getUrl()
+    lastTick: prop_('LAST_TICK') || '', lastBackup: prop_('LAST_BACKUP') || '',
+    online: { keys: !!rzKeys_(), test: /^rzp_test_/.test(prop_('RAZORPAY_KEY_ID') || ''), on: online_(), error: prop_('PAY_ERROR') || '' },
+    fast: { on: !!prop_('GITHUB_TOKEN'), error: prop_('PUBLISH_ERROR') || '', at: prop_('PUBLISHED_AT') || '', waiting: !!prop_('DIRTY') },
+    sheetUrl: user.role === 'admin' ? book_().getUrl() : ''
   };
 }
 function saveSettings_(d, user) {
-  var changes = d.settings || {}, names = [];
+  var changes = d.settings || {}, names = [], diffs = [], was = {};
   for (var k in changes) {
     if (!(k in DEFAULTS)) fail_('Unknown setting: ' + k);
+    if (user.role !== 'admin' && (OWNER_SETTINGS.indexOf(k) >= 0 || !can_(user, k === 'certs' ? 'certs' : 'content'))) fail_('You were not given access to change "' + (NAMES[k] || k) + '". Ask a full admin.', 'ROLE');
     var v = typeof changes[k] === 'string' ? changes[k].trim() : JSON.stringify(changes[k]);
     if (v.length > 40000) fail_('This text is too long: ' + k);
     if (k === 'upiId' && v && !/^[\w.\-]{2,}@[A-Za-z0-9.\-]{2,}$/.test(v)) fail_('UPI ID looks wrong. It should look like name@bank.');
@@ -2903,18 +3066,22 @@ function saveSettings_(d, user) {
     if (k === 'checkTime' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) fail_('Choose a correct payment check time.');
     if (k === 'holdMinutes') int_(v, 10, 1440, 'Seat hold time');
     if (k === 'confirmHours') int_(v, 1, 72, 'Confirmation hours');
+    if (/^color/.test(k) && !/^#[0-9a-f]{6}$/i.test(v)) fail_('Choose a correct colour.');
+    if (k === 'payMode' && v === 'razorpay' && !rzKeys_()) fail_('Add the Razorpay keys in Google Apps Script first. The steps are in README.');
+    if (k === 'siteOpen' && v !== 'yes' && v !== 'no') fail_('Choose open or closed.');
     if (k === 'contactEmail') v = email_(v, 'Contact email');
     if (['siteUrl', 'instagram', 'facebook'].indexOf(k) >= 0) v = url_(v, k);
     var row = find_('Settings', 'key', k), before = settings_()[k];
     if (v === before) continue;
     if (row) update_('Settings', row, { value: v }); else insert_('Settings', [{ key: k, value: v }]);
-    settings_()[k] = v;
-    names.push(/^upi/.test(k) ? k + ': "' + before + '" -> "' + v + '"' : k);
+    settings_()[k] = v; was[k] = before; diffs = diffs.concat(diff_(NAMES[k] || k, before, v));
+    if (k === 'siteOpen') tellOwners_(v === 'yes' ? 'The website is now open to everyone' : 'The website is now closed', user.name + ' (' + user.email + ') did this just now.');
+    names.push(/^(upi|payMode)/.test(k) ? k + ': "' + before + '" -> "' + v + '"' : k);
   }
-  if (names.length) log_(user.email, 'Settings changed', names.join(', '), '');
+  if (names.length) log_(user.email, 'Website changed', Object.keys(was).map(function (k) { return NAMES[k] || k; }).join(', '), MEMO.why || '', { changes: diffs, undo: { kind: 'setting', values: was } });
   // Changing where money goes is the most dangerous edit, so both admins hear about it.
-  if (names.some(function (n) { return /^upi/.test(n); })) admins_().forEach(function (a) {
-    mail_(a, 'Payment details on the website were changed', 'note', { title: 'Payment details changed', text: user.name + ' (' + user.email + ') changed: ' + names.filter(function (n) { return /^upi/.test(n); }).join('; ') + '. If this was not planned, open the Admin page and correct it now.' });
+  if (names.some(function (n) { return /^(upi|payMode)/.test(n); })) admins_().forEach(function (a) {
+    mail_(a, 'Payment details on the website were changed', 'note', { title: 'Payment details changed', text: user.name + ' (' + user.email + ') changed: ' + names.filter(function (n) { return /^(upi|payMode)/.test(n); }).join('; ') + '. If this was not planned, open the Admin page and correct it now.' });
   });
   changed_();
   return {};
@@ -2948,13 +3115,17 @@ function saveEvent_(d, user) {
   if (!/^[A-Z]{2,5}$/.test(o.code)) fail_('Ticket code must be 2 to 5 letters, like TE.');
   if (rows_('Events').some(function (x) { return x.code === o.code && x !== old; })) fail_('Ticket code ' + o.code + ' is used by another event.');
   if (old && old.code !== o.code && rows_('Entries').some(function (x) { return x.eventId === old.id && x.serial; })) fail_('Tickets were already given, so the ticket code cannot change.');
+  o.closeAt = text_(e.closeAt, 16, 'Closing time');
+  if (o.closeAt && !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(o.closeAt)) fail_('Choose a correct closing date and time.');
+  var was = old ? clean_(old) : null;
   if (old) { update_('Events', old, o); o.id = old.id; }
   else {
     var base = o.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'event', id = base, n = 2;
     while (find_('Events', 'id', id)) id = base + '-' + n++;
     o.id = id; insert_('Events', [o]);
   }
-  log_(user.email, old ? 'Event changed' : 'Event added', o.id, 'Fee ' + o.fee + ', ' + o.status);
+  var ch = was ? diffRow_(was, o, ['name', 'code', 'short', 'description', 'rules', 'date', 'time', 'venue', 'poster', 'fee', 'feePer', 'mode', 'minTeam', 'maxTeam', 'seats', 'status', 'questions', 'whatsapp', 'order', 'closeAt']) : [];
+  if (!was || ch.length) log_(user.email, was ? 'Event changed' : 'Event added', o.name, MEMO.why || (was ? '' : 'Fee ' + o.fee + ', ' + o.status), { changes: ch, undo: was ? { kind: 'event', id: o.id, row: was } : null });
   changed_();
   return { id: o.id };
 }
@@ -2965,31 +3136,38 @@ function saveSponsor_(d, user) {
     name: text_(x.name, 100, 'Sponsor name', true), tier: text_(x.tier, 40, 'Type', true), logo: text_(x.logo, 200, 'Logo'), link: url_(x.link, 'Website'),
     order: x.order === '' || x.order === undefined ? rows_('Sponsors').length + 1 : int_(x.order, 0, 999, 'Order'), status: x.status === 'hidden' ? 'hidden' : 'shown'
   };
+  var was = old ? clean_(old) : null;
   if (old) update_('Sponsors', old, o); else { o.id = 's' + uid_().slice(0, 10); insert_('Sponsors', [o]); }
-  log_(user.email, old ? 'Sponsor changed' : 'Sponsor added', o.name, o.tier + ', ' + o.status);
+  var ch = was ? diffRow_(was, o, ['name', 'tier', 'logo', 'link', 'order', 'status']) : [];
+  if (!was || ch.length) log_(user.email, was ? 'Sponsor changed' : 'Sponsor added', o.name, MEMO.why || (was ? '' : o.tier), { changes: ch, undo: was ? { kind: 'sponsor', id: x.id, row: was } : null });
   changed_();
   return {};
 }
 function admins_() { return rows_('Staff').filter(function (s) { return s.role === 'admin'; }).map(function (s) { return s.email; }); }
 function saveStaff_(d, user) {
-  var em = email_(d.email), old = find_('Staff', 'email', em), role = d.role === 'admin' ? 'admin' : 'lead';
+  var em = email_(d.email), old = find_('Staff', 'email', em), role = d.role === 'admin' || d.role === 'limited' ? d.role : 'lead', was = old ? clean_(old) : null;
+  if (user.role !== 'admin' && (role !== 'lead' || (old && old.role !== 'lead'))) fail_('Only a full admin can add or change admins.', 'ROLE');
+  var perms = role === 'limited' ? PERMS.filter(function (p) { return (d.perms || []).indexOf(p) >= 0; }) : [];
+  if (role === 'limited' && !perms.length) fail_('Tick at least one thing this admin can do.');
   var ids = (d.events || []).filter(function (id) { return find_('Events', 'id', id); });
   if (role === 'lead' && !ids.length) fail_('Choose at least one event for this lead.');
-  if (role === 'admin' && admins_().filter(function (a) { return a !== em; }).length >= MAX_ADMINS) fail_('There can be only ' + MAX_ADMINS + ' admins. Remove one first.');
-  if (old && old.role === 'admin' && role !== 'admin' && admins_().length < 2) fail_('This is the only admin. Add another admin first.');
-  var o = { email: em, name: text_(d.name, 80, 'Name', true), role: role, events: role === 'admin' ? '' : ids.join(',') };
+  if (role === 'admin' && admins_().filter(function (a) { return a !== em; }).length >= MAX_ADMINS) fail_('There can be only ' + MAX_ADMINS + ' admins with full access. Choose "Limited admin" and tick what they may do.');
+  if (old && old.role === 'admin' && role !== 'admin' && admins_().length < 2) fail_('This is the only full admin. Add another one first.');
+  var o = { email: em, name: text_(d.name, 80, 'Name', true), role: role, events: role === 'lead' ? ids.join(',') : '', perms: perms.join(',') };
   if (old) update_('Staff', old, o); else { o.added = now_(); insert_('Staff', [o]); }
-  log_(user.email, old ? 'Staff changed' : 'Staff added', em, role + ' ' + o.events);
-  if (role === 'admin' && !(old && old.role === 'admin')) admins_().forEach(function (a) { mail_(a, 'New website admin: ' + o.name, 'note', { title: 'New admin added', text: user.name + ' made ' + o.name + ' (' + em + ') an admin of the iSquareR website.' }); });
+  log_(user.email, was ? 'Staff changed' : 'Staff added', o.name + ' (' + em + ')', was ? '' : role + ' ' + o.events + o.perms, { changes: was ? diffRow_(was, o, ['name', 'role', 'events', 'perms']) : [] });
+  if (role !== 'lead' && (!was || was.role !== role || was.perms !== o.perms)) tellOwners_('Admin access changed: ' + o.name, user.name + ' gave ' + o.name + ' (' + em + ') ' + (role === 'admin' ? 'FULL access' : 'limited access to: ' + perms.join(', ')) + ' on the iSquareR website.');
   return {};
 }
 function removeStaff_(d, user) {
   var s = find_('Staff', 'email', d.email);
   if (!s) fail_('Not found.');
+  if (user.role !== 'admin' && s.role !== 'lead') fail_('Only a full admin can remove admins.', 'ROLE');
   if (s.email === user.email) fail_('You cannot remove yourself. Ask the other admin.');
   table_('Staff').sh.deleteRow(s._row);
   delete MEMO.Staff;
-  log_(user.email, 'Staff removed', s.email, s.role);
+  log_(user.email, 'Staff removed', s.name + ' (' + s.email + ')', s.role);
+  if (s.role !== 'lead') tellOwners_('Admin removed: ' + s.name, user.name + ' removed ' + s.name + ' (' + s.email + ').');
   return {};
 }
 
@@ -3024,7 +3202,222 @@ function publicFile_(d) {
   if (!f || f.access !== 'public') fail_('File not found.');
   return readFile_(f);
 }
-function privateFile_(d) { var f = find_('Files', 'id', d.id); if (!f) fail_('File not found.'); return readFile_(f); }
+function privateFile_(d) {
+  var id = String(d.id || ''), own = id && (find_('Registrations', 'shot', id) || find_('Entries', 'idCard', id) || find_('Entries', 'photo', id));
+  if (own) return { name: 'photo.jpg', data: photo_(id) };
+  var f = find_('Files', 'id', d.id); if (!f) fail_('File not found.'); return readFile_(f); }
+
+/* ---------- photos sent by students (ID cards, payment screenshots) ----------
+   They are saved before the registration, outside the queue, so a slow upload never blocks other people.
+   The student gets back a signed ticket, not a file name, so nobody can attach or open another person's photo. */
+function sign_(kind, id, at) { return sha_(prop_('SECRET') + '|' + kind + '|' + id + '|' + at + '|' + prop_('SECRET')).slice(0, 32); }
+function putFile_(d) {
+  var kind = d.kind === 'pay' ? 'pay' : 'id', m = /^data:image\/jpeg;base64,(\/9j\/[A-Za-z0-9+\/=]+)$/.exec(String(d.data || ''));
+  if (!m) fail_('This photo could not be read. Please use a JPG or PNG photo.');
+  if (m[1].length > 1100000) fail_('The photo is too large. Please take a smaller one.');
+  limit_('photos' + Math.floor(Date.now() / 60000), 400, 120, 'Many people are uploading at this moment. Please try again in a minute.');
+  var id = folder_(kind === 'pay' ? 'Payment screenshots' : 'ID cards').createFile(Utilities.newBlob(Utilities.base64Decode(m[1]), 'image/jpeg', kind + '-' + now_().slice(0, 19).replace(/:/g, '.') + '.jpg')).getId();
+  var at = Date.now();
+  return { ticket: [id, at, sign_(kind, id, at)].join('~') };
+}
+function openToken_(t, kind, label, required) {
+  if (!t) { if (required) fail_(label + ' is needed. Please add the photo.', 'PHOTO'); return ''; }
+  var p = String(t).split('~');
+  if (p.length !== 3 || sign_(kind, p[0], p[1]) !== p[2]) fail_(label + ' was not uploaded correctly. Please add it again.', 'PHOTO');
+  if (Date.now() - Number(p[1]) > 86400000) fail_(label + ' was added too long ago. Please add it again.', 'PHOTO');
+  return p[0];
+}
+function photo_(id) {
+  var c = CacheService.getScriptCache(), hit = c.get('ph_' + id);
+  if (hit) return hit;
+  var s;
+  try { s = 'data:image/jpeg;base64,' + Utilities.base64Encode(DriveApp.getFileById(id).getBlob().getBytes()); } catch (e) { fail_('This photo was deleted.'); }
+  try { c.put('ph_' + id, s, 1800); } catch (e) { /* too large to keep: fine */ }
+  return s;
+}
+// Everything the person at the entry needs to check who is standing there.
+function entryInfo_(d, user) {
+  var e = find_('Entries', 'entryId', d.entryId);
+  if (!e) fail_('Entry not found.');
+  canGate_(user, e.eventId);
+  var r = find_('Registrations', 'regId', e.regId), name = {};
+  rows_('Events').forEach(function (x) { name[x.id] = x.name; });
+  return {
+    name: e.name, roll: e.roll, college: e.college, phone: e.phone || r.phone, regId: r.regId, amount: Number(r.amount), status: r.status, team: r.teamName,
+    members: rows_('Entries').filter(function (x) { return x.regId === r.regId; }).map(function (x) { return { name: x.name, at: x.verifiedAt }; }),
+    others: myEntries_(e.email).filter(function (x) { return x.entry.entryId !== e.entryId && x.reg.status === 'confirmed'; }).map(function (x) { return name[x.entry.eventId]; }),
+    idCard: e.idCard ? photo_(e.idCard) : '', photo: e.photo ? photo_(e.photo) : ''
+  };
+}
+// After the fest: remove the most private things we hold.
+function deletePhotos_(d, user) {
+  if (d.sure !== 'DELETE') fail_('Type DELETE to continue.');
+  var n = 0, stop = Date.now() + 280000, more = false;
+  ['ID cards', 'Payment screenshots'].forEach(function (name) {
+    if (d.only && d.only !== name) return;
+    var it = folder_(name).getFiles();
+    while (it.hasNext()) { if (Date.now() > stop) { more = true; return; } var f = it.next(); CacheService.getScriptCache().remove('ph_' + f.getId()); f.setTrashed(true); n++; }
+  });
+  lockDo_(function () { log_(user.email, 'Student photos deleted', String(n), ''); });
+  return { count: n, more: more };
+}
+function clearTests_(d, user) {
+  if (d.sure !== 'DELETE') fail_('Type DELETE to continue.');
+  if (settings_().siteOpen === 'yes') fail_('Close the website first. This removes every registration.');
+  DriveApp.getFileById(prop_('SHEET_ID')).makeCopy('Before clearing ' + now_().slice(0, 16).replace(':', '.'), folder_('Backups'));
+  var n = rows_('Registrations').length;
+  ['Registrations', 'Entries', 'People', 'Outbox'].forEach(function (t) {
+    var x = table_(t); if (x.last > 1) x.sh.getRange(2, 1, x.last - 1, x.head.length).clearContent();
+    delete MEMO[t];
+  });
+  log_(user.email, 'All registrations cleared', String(n), 'A backup copy is in Drive, Backups');
+  tellOwners_('All registrations were cleared', user.name + ' (' + user.email + ') cleared ' + n + ' registrations. A backup copy is in Drive, Backups.');
+  changed_();
+  return { count: n };
+}
+function sweepPhotos_() {                                     // photos whose registration was never finished
+  var used = {}, stop = Date.now() + 120000, old = Date.now() - 2 * 86400000;
+  rows_('Registrations').forEach(function (r) { used[r.shot] = 1; }); rows_('Entries').forEach(function (e) { used[e.idCard] = used[e.photo] = 1; });
+  ['ID cards', 'Payment screenshots'].forEach(function (name) {
+    var it = folder_(name).getFiles();
+    while (it.hasNext() && Date.now() < stop) { var f = it.next(); if (!used[f.getId()] && f.getDateCreated().getTime() < old) f.setTrashed(true); }
+  });
+}
+function seats_(d) { var e = fullContent_().events.filter(function (x) { return x.id === d.eventId; })[0]; return e ? { left: e.left, status: over_(e) ? 'closed' : e.status } : { left: 0, status: 'closed' }; }
+
+/* ---------- online payment (Razorpay) ----------
+   Used only when an admin turns it on and both keys are saved in Script properties.
+   The student's browser is never believed: Google asks Razorpay itself before confirming anyone. */
+function rzKeys_() { var a = prop_('RAZORPAY_KEY_ID'), b = prop_('RAZORPAY_KEY_SECRET'); return a && b ? { id: a.trim(), secret: b.trim() } : null; }
+function online_() {
+  var k = rzKeys_(), s = settings_();
+  // With test keys anybody could "pay" without money, so they work only while the website is closed.
+  return !!k && s.payMode === 'razorpay' && (!/^rzp_test_/.test(k.id) || s.siteOpen !== 'yes');
+}
+function rzAsk_(method, path, body) {
+  var k = rzKeys_(), o = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Basic ' + Utilities.base64Encode(k.id + ':' + k.secret) } };
+  if (body) { o.contentType = 'application/json'; o.payload = JSON.stringify(body); }
+  return { url: 'https://api.razorpay.com/v1' + path, o: o };
+}
+function rzRead_(r) {
+  var code = r.getResponseCode(), j = json_(r.getContentText(), {});
+  if (code >= 300) { var why = 'Razorpay said ' + code + ': ' + String((j.error || {}).description || '').slice(0, 200); prop_('PAY_ERROR', why); throw new Error(why); }
+  return j;
+}
+function rz_(method, path, body) { var q = rzAsk_(method, path, body); return rzRead_(UrlFetchApp.fetch(q.url, q.o)); }
+function payOrder_(d) {
+  var r = ownReg_(d), k = rzKeys_(), paise = Number(r.amount) * 100;
+  if (!online_()) fail_('Online payment is not available now. Please open this page again.');
+  if (['unpaid', 'rejected'].indexOf(r.status) < 0 || !paise) fail_('This registration cannot take a payment now (status: ' + r.status + ').');
+  limit_('order_' + r.regId, 12, 1800);
+  var id = r.orderId;
+  if (!id) {
+    try { id = rz_('post', '/orders', { amount: paise, currency: 'INR', receipt: r.regId, notes: { registration: r.regId, event: r.eventId } }).id; prop_('PAY_ERROR', null); }
+    catch (e) { console.error(e.message); fail_('The payment page could not be opened. Please try again in a minute.', 'PAY'); }
+    var kept = lockDo_(function () { var x = find_('Registrations', 'regId', r.regId); if (!x.orderId) update_('Registrations', x, { orderId: id }); return x.orderId; });
+    if (!kept) fail_('Many people are paying at this moment. Please try again.', 'BUSY');
+    id = kept;
+  }
+  return { keyId: k.id, orderId: id, amount: paise, test: /^rzp_test_/.test(k.id), name: settings_().upiName, event: (find_('Events', 'id', r.eventId) || {}).name, prefill: { name: r.leaderName, email: r.leaderEmail, contact: '+91' + r.phone } };
+}
+// pays: what Razorpay lists for this order. Returns true when the money is really there.
+function settle_(regId, pays) {
+  var r = find_('Registrations', 'regId', regId), good = null, paise = Number(r.amount) * 100;
+  pays.forEach(function (p) { if (p.order_id === r.orderId && p.amount === paise && p.currency === 'INR' && (p.status === 'captured' || p.status === 'authorized')) good = good && good.status === 'captured' ? good : p; });
+  if (!good) return false;
+  if (good.status === 'authorized') {                         // approved by the bank but not taken yet
+    good = rz_('post', '/payments/' + good.id + '/capture', { amount: paise, currency: 'INR' });
+    if (good.status !== 'captured') return false;
+  }
+  return !!lockDo_(function () {
+    var x = find_('Registrations', 'regId', regId), rrn = String((good.acquirer_data || {}).rrn || (good.acquirer_data || {}).upi_transaction_id || '');
+    if (x.payId) return true;
+    var ev = find_('Events', 'id', x.eventId), full = ev.seats && !holds_(x) && used_(ev.id) >= Number(ev.seats);
+    update_('Registrations', x, { payId: good.id, utr: /^\d{12}$/.test(rrn) ? rrn : '', submittedAt: now_() });
+    try { confirm_(x, 'Razorpay', full ? 'Paid online after the seats were full' : 'Paid online'); }
+    catch (e) {                                                // the money is taken, so a person must decide
+      if (!e.user) throw e;
+      update_('Registrations', x, { status: 'submitted', note: 'Paid online (' + good.id + '), but: ' + e.message });
+    }
+    log_('Razorpay', 'Payment received', regId, 'Rs ' + x.amount + ', ' + good.id);
+    changed_('seats');
+    return true;
+  });
+}
+function payDone_(d) {
+  var r = ownReg_(d), pid = String(d.paymentId || '');
+  if (!r.orderId || !rzKeys_()) fail_('No online payment was started for this registration.');
+  var sig = Utilities.computeHmacSha256Signature(r.orderId + '|' + pid, rzKeys_().secret).map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+  if (!/^pay_\w+$/.test(pid) || sig !== d.signature) fail_('This payment could not be verified.', 'PAY');
+  var p;
+  try { p = rz_('get', '/payments/' + pid); } catch (e) { console.error(e.message); fail_('Your payment is being checked. Do not pay again. This page will update in a few minutes.', 'WAIT'); }
+  if (!settle_(r.regId, [p])) fail_('Your payment is being checked. Do not pay again. This page will update in a few minutes.', 'WAIT');
+  MEMO = {};
+  return regView_(ownReg_(d), true);
+}
+function payCheck_(d) {                                        // "I paid but it does not show"
+  var r = ownReg_(d);
+  limit_('check_' + r.regId, 20, 900);
+  if (r.orderId && !r.payId && rzKeys_()) {
+    try { settle_(r.regId, rz_('get', '/orders/' + r.orderId + '/payments').items || []); } catch (e) { console.error(e.message); fail_('The payment company did not answer. Please try again in a few minutes.', 'PAY'); }
+    MEMO = {}; r = ownReg_(d);
+  }
+  return regView_(r, true);
+}
+function sweepOrders_(hours) {                                 // the phone died or the page was closed right after paying
+  if (!rzKeys_()) return;
+  var list = rows_('Registrations').filter(function (r) { return r.orderId && !r.payId && ['unpaid', 'rejected', 'replaced'].indexOf(r.status) >= 0 && Date.now() - new Date(r.created).getTime() < hours * 3600000; }).slice(-200).map(function (r) { return { id: r.regId, order: r.orderId }; });
+  for (var i = 0; i < list.length; i += 20) {
+    var part = list.slice(i, i + 20);
+    UrlFetchApp.fetchAll(part.map(function (x) { var q = rzAsk_('get', '/orders/' + x.order + '/payments'); q.o.url = q.url; return q.o; })).forEach(function (r, n) {
+      try { var pays = rzRead_(r).items || []; if (pays.length) { MEMO = {}; settle_(part[n].id, pays); } } catch (e) { console.error(e.message); }
+    });
+  }
+}
+
+/* ---------- fast public copy ----------
+   Visitors read one small file from GitHub instead of asking Google. Google is used only to register, pay and log in. */
+function visitorView_() {
+  var all = fullContent_();
+  return all.settings.siteOpen === 'yes' ? all : closedView_(all.settings);
+}
+function publish_(now) {
+  var token = prop_('GITHUB_TOKEN'), repo = prop_('GITHUB_REPO') || GITHUB_REPO, c = CacheService.getScriptCache();
+  if (!token) return { off: true };
+  if (c.get('publishing')) return { busy: true };
+  c.put('publishing', '1', 300);
+  try {
+    MEMO = {}; c.remove('content'); prop_('DIRTY', null); prop_('DIRTY_SEATS', null); prop_('LAST_PUBLISH', Date.now());
+    var gh = function (method, path, body) {
+      var o = { method: method, headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' }, muteHttpExceptions: true };
+      if (body) { o.contentType = 'application/json'; o.payload = JSON.stringify(body); }
+      var r = UrlFetchApp.fetch('https://api.github.com/repos/' + repo + path, o), code = r.getResponseCode(), j = json_(r.getContentText(), {});
+      if (code >= 300) throw new Error('GitHub said ' + code + (code === 401 ? ': the token is wrong or has expired' : code === 403 || code === 404 ? ': the token may not change this repository' : ': ' + String(j.message).slice(0, 120)));
+      return j;
+    };
+    var view = JSON.parse(JSON.stringify(visitorView_())), text = JSON.stringify(view), tree = [], sent = {}, links = {};
+    rows_('Files').forEach(function (f) {
+      if (f.access !== 'public' || text.replace(JSON.stringify(view.links), '').indexOf(f.id) < 0) return;
+      links[f.id] = 'data/media/' + f.id + ({ 'image/png': '.png', 'application/pdf': '.pdf' }[f.mime] || '.jpg');
+      if (f.link !== links[f.id]) sent[f.id] = f;
+    });
+    view.links = links; text = JSON.stringify(view);
+    var hash = sha_(text);
+    if (!now && prop_('LAST_HASH') === hash && !Object.keys(sent).length) { prop_('PUBLISH_ERROR', null); return { same: true }; }
+    for (var id in sent) tree.push({ path: links[id], mode: '100644', type: 'blob', sha: gh('post', '/git/blobs', { encoding: 'base64', content: Utilities.base64Encode(DriveApp.getFileById(id).getBlob().getBytes()) }).sha });
+    tree.push({ path: 'data/site.json', mode: '100644', type: 'blob', content: text }, { path: '.nojekyll', mode: '100644', type: 'blob', content: '\n' });
+    var base = gh('get', '/git/ref/heads/main').object.sha, old = gh('get', '/git/commits/' + base);
+    var t = gh('post', '/git/trees', { base_tree: old.tree.sha, tree: tree });
+    if (t.sha !== old.tree.sha) gh('patch', '/git/refs/heads/main', { sha: gh('post', '/git/commits', { message: 'Website content updated from the admin page', tree: t.sha, parents: [base] }).sha });
+    if (Object.keys(sent).length) lockDo_(function () { for (var k in sent) update_('Files', find_('Files', 'id', k), { link: links[k] }); c.remove('content'); });
+    prop_('LAST_HASH', hash); prop_('PUBLISH_ERROR', null); prop_('PUBLISHED_AT', now_());
+    return t.sha === old.tree.sha ? { same: true } : { done: true };
+  } catch (e) {
+    prop_('DIRTY', '1'); prop_('PUBLISH_ERROR', String(e.message || e).slice(0, 300));
+    if (now) fail_('The public copy was not updated. ' + String(e.message || e).slice(0, 200), 'PUBLISH');
+    return { error: true };
+  } finally { c.remove('publishing'); }
+}
 
 /* ---------- staff login: a one-time code by email, no passwords to steal ---------- */
 function loginStart_(d) {
@@ -3047,17 +3440,18 @@ function loginVerify_(d) {
   var token = uid_() + uid_(), all = PropertiesService.getScriptProperties().getProperties();
   for (var k in all) if (k.indexOf('ses_') === 0 && Number(all[k].split('|')[1]) < Date.now()) prop_(k, null);
   prop_('ses_' + sha_(token), em + '|' + (Date.now() + SESSION_HOURS * 3600000));
-  return { token: token, me: { email: s.email, name: s.name, role: s.role, events: s.events } };
+  lockDo_(function () { log_(em, 'Logged in', s.role, ''); return true; });
+  return { token: token, me: { email: s.email, name: s.name, role: s.role, events: s.events, perms: s.perms } };
 }
 function auth_(token, role) {
   var v = token ? prop_('ses_' + sha_(String(token))) : null, p = v ? v.split('|') : null;
   if (!p || Number(p[1]) < Date.now()) fail_('Please log in again.', 'LOGIN');
   var s = find_('Staff', 'email', p[0]);                      // read every time, so a removed person is out at once
   if (!s) fail_('Please log in again.', 'LOGIN');
-  if (role === 'admin' && s.role !== 'admin') fail_('Only an admin can do this.', 'ROLE');
-  return { email: s.email, name: s.name, role: s.role, events: s.events };
+  if (role === 'admin' && s.role !== 'admin' && s.role !== 'limited') fail_('Only an admin can do this.', 'ROLE');
+  return { email: s.email, name: s.name, role: s.role, events: s.events, perms: s.perms };
 }
-function me_(d, user) { return { me: user, events: rows_('Events').filter(function (e) { return user.role === 'admin' || user.events.split(',').indexOf(e.id) >= 0; }).map(function (e) { return { id: e.id, name: e.name, date: e.date, time: e.time, venue: e.venue }; }) }; }
+function me_(d, user) { return { me: user, events: rows_('Events').filter(function (e) { return can_(user, 'gate') || user.events.split(',').indexOf(e.id) >= 0; }).map(function (e) { return { id: e.id, name: e.name, date: e.date, time: e.time, venue: e.venue }; }) }; }
 function logout_(d, user, req) { prop_('ses_' + sha_(req.token), null); return {}; }
 
 /* ---------- email ---------- */
@@ -3117,13 +3511,13 @@ function sendQueue_(max) {
 
 function shell_(title, inner) {
   var s = settings_();
-  return '<div style="background:#f6efe6;padding:20px 10px;font-family:Arial,Helvetica,sans-serif;color:#2b1420;font-size:16px;line-height:1.5"><div style="max-width:560px;margin:0 auto;background:#fff">' +
-    '<div style="background:#5a1033;color:#fff;padding:20px 24px;font-size:20px;font-weight:bold">' + esc_(s.festName) + '</div><div style="padding:22px 24px"><h2 style="margin:0 0 12px;font-size:22px;color:#5a1033">' + esc_(title) + '</h2>' + inner +
-    '</div><div style="padding:14px 24px;background:#f0e4d6;font-size:13px">Questions? Write to ' + esc_(s.contactEmail) + '. We never ask for your UPI PIN, OTP or password.</div></div></div>';
+  return '<div style="background:' + s.colorLight + ';padding:20px 10px;font-family:Arial,Helvetica,sans-serif;color:#2b1420;font-size:16px;line-height:1.5"><div style="max-width:560px;margin:0 auto;background:#fff">' +
+    '<div style="background:' + s.colorMain + ';color:#fff;padding:20px 24px;font-size:20px;font-weight:bold">' + esc_(s.festName) + '</div><div style="padding:22px 24px"><h2 style="margin:0 0 12px;font-size:22px;color:' + s.colorMain + '">' + esc_(title) + '</h2>' + inner +
+    '</div><div style="padding:14px 24px;background:' + s.colorLight + ';font-size:13px">Questions? Write to ' + esc_(s.contactEmail) + '. We never ask for your UPI PIN, OTP or password.</div></div></div>';
 }
 function line_(k, v) { return v ? '<tr><td style="padding:5px 14px 5px 0;color:#7a5a68;vertical-align:top">' + esc_(k) + '</td><td style="padding:5px 0"><b>' + esc_(v) + '</b></td></tr>' : ''; }
 function day_(iso) { if (!iso) return ''; var p = iso.slice(0, 10).split('-'); return Number(p[2]) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][p[1] - 1] + ' ' + p[0]; }
-function button_(hash, label) { var u = settings_().siteUrl; return u ? '<p style="margin:18px 0"><a href="' + esc_(u + '#' + hash) + '" style="background:#5a1033;color:#fff;padding:12px 20px;text-decoration:none;font-weight:bold;display:inline-block">' + esc_(label) + '</a></p>' : ''; }
+function button_(hash, label) { var u = settings_().siteUrl; return u ? '<p style="margin:18px 0"><a href="' + esc_(u + '#' + hash) + '" style="background:' + settings_().colorMain + ';color:#fff;padding:12px 20px;text-decoration:none;font-weight:bold;display:inline-block">' + esc_(label) + '</a></p>' : ''; }
 
 function build_(m) {
   var p = json_(m.payload, {}), s = settings_();
@@ -3144,7 +3538,7 @@ function build_(m) {
     var person = find_('People', 'email', p.email), list = myEntries_(p.email);
     if (!person || !list.length) return null;                 // moved or cancelled meanwhile: nothing to send
     out.inlineImages = { qr: qrBlob_('I2R' + person.token) };
-    out.htmlBody = shell_('Your entry pass', '<p>Hi ' + esc_(list[0].entry.name) + ',</p><p>Show this QR code at the entry of each event. It is one pass for all your events. Do not share it: each event lets it in only once.</p><p style="text-align:center"><img src="cid:qr" width="240" height="240" alt="Your QR pass"></p>' +
+    out.htmlBody = shell_(p.title || 'Your entry pass', '<p>Hi ' + esc_(list[0].entry.name) + ',</p><p>Show this QR code at the entry of each event. It is one pass for all your events. Do not share it: each event lets it in only once.</p><p style="text-align:center"><img src="cid:qr" width="240" height="240" alt="Your QR pass"></p>' +
       list.map(function (x) {
         return '<div style="background:#f6efe6;padding:12px 16px;margin:0 0 10px"><b style="font-size:17px">' + esc_(x.event.name) + '</b><table style="border-collapse:collapse">' + line_('Ticket', x.entry.ticket || 'Payment being checked') + line_('Team', x.reg.teamName) +
           line_('Date', [day_(x.event.date), x.event.time].filter(String).join(', ')) + line_('Venue', x.event.venue) + '</table>' + (x.reg.status === 'confirmed' && x.event.whatsapp ? '<a href="' + esc_(x.event.whatsapp) + '">Join the WhatsApp group</a>' : '') + '</div>';
@@ -3159,9 +3553,9 @@ function qrBlob_(text) {
 }
 function receipt_(r, ev) {
   var row = function (k, v) { return v ? '<tr><td style="padding:8px 30px 8px 0;color:#666">' + esc_(k) + '</td><td style="padding:8px 0"><b>' + esc_(v) + '</b></td></tr>' : ''; };
-  var html = '<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;font-size:14px"><div style="background-color:#5a1033;color:#ffffff;padding:24px"><div style="font-size:24px;font-weight:bold">' + esc_(settings_().festName) + '</div><div>IETE Student Chapter, GITAM (Deemed to be University), Visakhapatnam</div></div>' +
+  var html = '<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;font-size:14px"><div style="background-color:' + settings_().colorMain + ';color:#ffffff;padding:24px"><div style="font-size:24px;font-weight:bold">' + esc_(settings_().festName) + '</div><div>IETE Student Chapter, GITAM (Deemed to be University), Visakhapatnam</div></div>' +
     '<h1 style="font-size:22px;margin:28px 0 10px">Payment receipt</h1><table>' + row('Receipt number', r.receiptNo) + row('Date', day_(Utilities.formatDate(new Date(r.decidedAt), TZ, 'yyyy-MM-dd'))) + row('Received from', r.leaderName) + row('Registration', r.regId) + row('Event', ev.name) +
-    row('Team', r.teamName ? r.teamName + ' (' + r.people + ' members)' : '') + row('Paid by', r.utr ? 'UPI' : r.note.replace('Added by admin. ', '')) + row('UTR', r.utr) + '</table><div style="font-size:26px;font-weight:bold;margin:24px 0">Rs ' + esc_(r.amount) + '</div><p style="color:#666">For questions write to ' + esc_(settings_().contactEmail) + '. This receipt was made by computer and needs no signature.</p></body></html>';
+    row('Team', r.teamName ? r.teamName + ' (' + r.people + ' members)' : '') + row('Paid by', r.payId ? 'Online (Razorpay)' : r.utr ? 'UPI' : r.note.replace('Added by admin. ', '')) + row('Payment ID', r.payId) + row('UTR', r.utr) + '</table><div style="font-size:26px;font-weight:bold;margin:24px 0">Rs ' + esc_(r.amount) + '</div><p style="color:#666">For questions write to ' + esc_(settings_().contactEmail) + '. This receipt was made by computer and needs no signature.</p></body></html>';
   return Utilities.newBlob(html, 'text/html', 'receipt.html').getAs('application/pdf').setName('Receipt-' + r.regId + '.pdf');
 }
 
@@ -3170,14 +3564,33 @@ function tick() {
   MEMO = {};
   prop_('LAST_TICK', now_());
   sendQueue_(100);
+  var minute = new Date().getMinutes();
+  if (minute % 5 === 0) { sweepOrders_(minute === 0 ? 72 : 3); MEMO = {}; }
+  if (prop_('GITHUB_TOKEN')) {                                // GitHub asks for at most 10 updates an hour
+    var ago = Date.now() - Number(prop_('LAST_PUBLISH') || 0);
+    if ((prop_('DIRTY') && ago > 7 * 60000) || (prop_('DIRTY_SEATS') && ago > 30 * 60000)) publish_(false);
+  }
   MEMO = {};
   var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'), time = Utilities.formatDate(new Date(), TZ, 'HH:mm');
   if (time >= settings_().checkTime && prop_('LAST_REMINDER') !== today) {
     prop_('LAST_REMINDER', today);
     var wait = rows_('Registrations').filter(function (r) { return r.status === 'submitted'; }).length;
-    if (wait) lockDo_(function () { admins_().forEach(function (a) { mail_(a, wait + ' payments to check today', 'note', { title: 'Time to check payments', text: wait + ' registrations are waiting. Open the bank statement and the Admin page, then confirm them.' }); }); });
+    if (wait) lockDo_(function () { rows_('Staff').filter(function (x) { return can_(x, 'payments'); }).forEach(function (x) { mail_(x.email, wait + ' payments to check today', 'note', { title: 'Time to check payments', text: wait + ' registrations are waiting. Open the bank statement and the Admin page, then confirm them.' }); }); });
   }
-  if (time >= '02:00' && prop_('LAST_BACKUP') !== today) { prop_('LAST_BACKUP', today); backup_(today); }
+  if (time >= '21:00' && prop_('LAST_DIGEST') !== today) { prop_('LAST_DIGEST', today); lockDo_(function () { digest_(today); return true; }); MEMO = {}; }
+  if (settings_().remindDay === 'yes' && time >= '10:00' && prop_('LAST_DAYBEFORE') !== today) {
+    prop_('LAST_DAYBEFORE', today);
+    var next = Utilities.formatDate(new Date(Date.now() + 86400000), TZ, 'yyyy-MM-dd');
+    lockDo_(function () {
+      rows_('Events').filter(function (e) { return e.date === next; }).forEach(function (e) {
+        var ok = {}; rows_('Registrations').forEach(function (r) { if (r.eventId === e.id && r.status === 'confirmed') ok[r.regId] = 1; });
+        rows_('Entries').forEach(function (x) { if (ok[x.regId]) mail_(x.email, 'Tomorrow: ' + e.name + ', ' + settings_().festName, 'pass', { email: x.email, title: 'See you tomorrow at ' + e.name }); });
+      });
+      return true;
+    });
+    MEMO = {};
+  }
+  if (time >= '02:00' && prop_('LAST_BACKUP') !== today) { prop_('LAST_BACKUP', today); backup_(today); MEMO = {}; sweepPhotos_(); }
 }
 function backup_(day) {
   var f = folder_('Backups'), it, all = [];
@@ -3200,6 +3613,10 @@ function setup() {
   var b = book_();
   for (var name in TABLES) {
     var sh = b.getSheetByName(name) || b.insertSheet(name), head = TABLES[name];
+    if (sh.getLastRow() > 0) {                                // an older sheet: add the columns that are new
+      var have = sh.getDataRange().getDisplayValues()[0];
+      head.filter(function (h) { return have.indexOf(h) < 0; }).forEach(function (h, i) { sh.getRange(1, have.length + 1 + i, 1, 1).setNumberFormat('@').setValues([[h]]); });
+    }
     if (sh.getLastRow() === 0) { sh.getRange(1, 1, 1, head.length).setNumberFormat('@').setValues([head]); sh.setFrozenRows(1); }
   }
   var first = b.getSheetByName('Sheet1'); if (first) b.deleteSheet(first);
@@ -3211,9 +3628,14 @@ function setup() {
     return { id: 'past' + (i + 1), name: n, tier: 'Past supporter', logo: 'img/past' + (i + 1) + '.png', order: i + 1, status: 'shown' };
   }));
   SpreadsheetApp.flush();
+  if (!prop_('SECRET')) prop_('SECRET', uid_() + uid_());
+  prop_('VERSION', VERSION); changed_(); CacheService.getScriptCache().remove('content');
   ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'tick') ScriptApp.deleteTrigger(t); });
   ScriptApp.newTrigger('tick').timeBased().everyMinutes(1).create();
-  console.log('SETUP DONE. First admin: ' + rows_('Staff')[0].email + '\nData sheet: ' + b.getUrl() + '\nNext: Deploy > New deployment > Web app.');
+  if (prop_('GITHUB_TOKEN')) { var p = publish_(false); console.log(p.error ? 'FAST COPY FAILED. ' + prop_('PUBLISH_ERROR') : 'FAST COPY IS WORKING.'); }
+  else console.log('The fast copy is off: no GITHUB_TOKEN yet. The website works, but slowly.');
+  MEMO = {}; b = book_();
+  console.log('SETUP DONE. First admin: ' + rows_('Staff')[0].email + '\nData sheet: ' + b.getUrl() + '\nNext: Deploy > Manage deployments > pencil > New version > Deploy.');
 }
 var SEED_EVENTS = [
   ['tech-expo', 'TE', 'Tech Expo', 'Working models and student projects in AI, robotics and IoT', 'Bring a working model or project and show it to students, faculty and guests.', 'both'],
@@ -3225,5 +3647,5 @@ var SEED_EVENTS = [
 ];
 
 return { doPost: doPost, setup: setup, tick: tick, build: build_ };
-})(G.SpreadsheetApp, G.DriveApp, G.MailApp, G.CacheService, G.PropertiesService, G.LockService, G.Utilities, G.ContentService, G.ScriptApp, G.Session); }
+})(G.SpreadsheetApp, G.DriveApp, G.MailApp, G.CacheService, G.PropertiesService, G.LockService, G.Utilities, G.ContentService, G.ScriptApp, G.Session, G.UrlFetchApp); }
 if (typeof module !== 'undefined') module.exports = makeBackend;

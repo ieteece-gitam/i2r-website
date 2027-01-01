@@ -11,13 +11,19 @@ const day = iso => { if (!iso) return ''; const [y, m, d] = iso.slice(0, 10).spl
 const stamp = iso => iso ? new Date(iso).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '';
 const clock = t => { const m = /^(\d\d):(\d\d)$/.exec(t || ''); return m ? `${m[1] % 12 || 12}:${m[2]} ${m[1] < 12 ? 'AM' : 'PM'}` : t; };
 const rs = n => '₹' + Number(n || 0).toLocaleString('en-IN');
-let SITE = null, ME = null, G = null, BACK = null;
+let SITE_V = 0, SITE = null, ME = null, G = null, BACK = null;
 
 /* ---------- server ---------- */
-const AGAIN = ['content', 'register', 'payInfo', 'submitPayment', 'pass', 'certCheck', 'file', 'me', 'gateList', 'verifyEntry', 'adminData', 'privateFile'];
+const AGAIN = ['content', 'register', 'payInfo', 'submitPayment', 'pass', 'certCheck', 'file', 'me', 'gateList', 'verifyEntry', 'adminData', 'privateFile', 'putFile', 'seats', 'entryInfo', 'payOrder', 'payDone', 'payCheck', 'feedback', 'history'], BIG = ['register', 'submitPayment', 'putFile', 'payOrder', 'payDone'];
+const SYNC = ['saveSettings', 'saveEvent', 'saveSponsor', 'saveStaff', 'removeStaff', 'confirmPayments', 'decide', 'unverify', 'paperVerify', 'editEntry', 'addParticipant', 'setPhoto', 'retryMail', 'message', 'clearTests', 'restore'];
+const adminish = r => r === 'admin' || r === 'limited';
+const keepMe = m => { ME = m; store.set('role', m.role); store.set('perms', m.perms || ''); };
+// Only decides what to show. The server checks every permission again.
+const can = any => store.get('role') === 'admin' || (store.get('role') === 'limited' && any.split(' ').some(p => (store.get('perms') || '').split(',').includes(p)));
+let FRESH = 0;   // when the admin data last came along with a save
 class ApiError extends Error { constructor(m, code) { super(m); this.code = code; } }
 async function api(action, data = {}) {
-  const body = JSON.stringify({ action, data, token: store.get('token') });
+  const body = JSON.stringify({ action, data, token: store.get('token'), sync: adminish(ME?.role) && SYNC.includes(action) });
   for (let i = 0; ; i++) {
     let r;
     if (DEMO) { await wait(150); r = JSON.parse(BACK.doPost({ postData: { contents: body } }).getContent()); BACK.tick(); }
@@ -25,8 +31,10 @@ async function api(action, data = {}) {
       const c = new AbortController(), t = setTimeout(() => c.abort(), 60000);
       r = await (await fetch(window.I2R_API, { method: 'POST', body, signal: c.signal })).json(); clearTimeout(t);
     } catch { r = { ok: false, code: 'NET', error: 'No connection to the server. Check your internet and try again.' }; }
+    if (r.all) { A = r.all; keepMe(A.me); FRESH = Date.now(); } else if (!['adminData', 'content', 'file', 'privateFile', 'seats', 'entryInfo', 'gateList'].includes(action)) FRESH = 0;
     if (r.ok) return r.data;
-    if (i < 3 && (r.code === 'BUSY' || (r.code === 'NET' && navigator.onLine && AGAIN.includes(action)))) { await wait(900 * 2 ** i + Math.random() * 800); continue; }
+    if (i === 1 && BIG.includes(action)) toast('Many people are using the site right now. You are in the queue. Keep this page open.');
+    if (i < (BIG.includes(action) ? 7 : 3) && (r.code === 'BUSY' || (r.code === 'NET' && navigator.onLine && AGAIN.includes(action)))) { await wait(Math.min(9000, 900 * 2 ** i) + Math.random() * 1500); continue; }
     if (r.code === 'LOGIN') { store.set('token', null); ME = null; }
     throw new ApiError(r.error, r.code);
   }
@@ -37,6 +45,8 @@ const FILES = {};
 async function fileData(id) {
   if (/^(img|files)\//.test(id)) return id;
   return FILES[id] ||= (async () => {
+    const near = SITE?.links?.[id];
+    if (/^data\//.test(near || '')) try { const r = await fetch(near); if (r.ok) return URL.createObjectURL(await r.blob()); } catch { /* not there yet: ask Google */ }
     const key = location.origin + '/_i2r/' + id;
     try { const hit = await (await caches.open('i2r')).match(key); if (hit) return await hit.text(); } catch { /* no cache here */ }
     const d = (await api('file', { id })).data;
@@ -57,13 +67,13 @@ async function download(name, data) {
   const a = document.createElement('a'), b = data instanceof Blob ? data : await (await fetch(data)).blob(), u = URL.createObjectURL(b);
   a.href = u; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000);
 }
-async function shrink(file, max, type = 'image/jpeg') {
+async function shrink(file, max, type = 'image/jpeg', q = .86) {
   const u = URL.createObjectURL(file);
   try {
     const im = new Image(); im.src = u; try { await im.decode(); } catch { throw new Error('This picture could not be opened. Use a JPG or PNG.'); }
     const k = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
     const x = c.getContext('2d'); if (type === 'image/jpeg') { x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); } x.drawImage(im, 0, 0, c.width, c.height);
-    return c.toDataURL(type, .86);
+    let s = c.toDataURL(type, q); while (type === 'image/jpeg' && q < .8 && s.length > 1e6) s = c.toDataURL(type, q -= .12); return s;
   } finally { URL.revokeObjectURL(u); }
 }
 const readFile = f => new Promise((y, n) => { const r = new FileReader(); r.onload = () => y(r.result); r.onerror = n; r.readAsDataURL(f); });
@@ -91,10 +101,21 @@ const F = (label, name, val = '', o = {}) => `<label class="f">${h(label)}${o.hi
 const vals = f => Object.fromEntries($$('[name]', f).map(e => [e.name, e.type === 'checkbox' ? e.checked : e.value.trim()]));
 async function busy(btn, fn) { if (btn?.disabled) return; if (btn) btn.disabled = true; try { return await fn(); } catch (e) { toast(e.message); if (e.code === 'LOGIN') route(); } finally { if (btn) btn.disabled = false; } }
 
+/* ---------- colours, chosen in the admin page ---------- */
+const COLOURS = { colorMain: '#5a1033', colorLight: '#fbeed6', colorAccent: '#ff9a62' };
+const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+const mix = (c, to, k) => '#' + rgb(c).map(v => Math.round(v + (to - v) * k).toString(16).padStart(2, '0')).join('');
+const lum = c => { const [r, g, b] = rgb(c).map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + .05) / (y + .05); };
+function paint(s = {}) {
+  const [m, c, a] = Object.keys(COLOURS).map(k => /^#[0-9a-f]{6}$/i.test(s[k] || '') ? s[k] : COLOURS[k]);
+  for (const [k, v] of Object.entries({ m, d: mix(m, 0, .39), c, c2: mix(c, 255, .55), a })) document.documentElement.style.setProperty('--' + k, v);
+}
+
 /* ---------- pages ---------- */
 let leave = null;
-const show = html => { app.innerHTML = html; loadPics(app); };
-const SECTIONS = ['home', 'events', 'schedule', 'sponsors', 'faq', 'contact'];
+const show = html => { app.innerHTML = html; loadPics(app); rise(app); headerState(); };
+const SECTIONS = ['home', 'events', 'schedule', 'people', 'sponsors', 'winners', 'faq', 'contact'];
 async function route() {
   if (leave) { leave(); leave = null; }
   const p = decodeURIComponent(location.hash.slice(1)) || 'home'; let m;
@@ -102,7 +123,8 @@ async function route() {
   try {
     if (p === 'staff') await staffPage();
     else if (!SITE) return;
-    else if (SECTIONS.includes(p)) { if (!$('.hero')) homePage(); p === 'home' ? scrollTo(0, 0) : $('#' + p)?.scrollIntoView(); return; }
+    else if (SITE.closed) closedPage();
+    else if (SECTIONS.includes(p)) { if (!$('#events') || app.dataset.v !== String(SITE_V)) { homePage(); await wait(30); } p === 'home' ? scrollTo(0, 0) : $('#' + p)?.scrollIntoView(); return; }
     else if (m = /^event-(.+)$/.exec(p)) eventPage(m[1]);
     else if (m = /^register-(.+)$/.exec(p)) registerPage(m[1]);
     else if (m = /^pay-(IR27-\d+)-(\w+)$/.exec(p)) await payPage(m[1], m[2]);
@@ -114,14 +136,29 @@ async function route() {
   } catch (e) { show(`<section><div class="wrap narrow"><h2>That did not work</h2><p>${h(e.message)}</p><div class="row"><button class="btn" onclick="route()">Try again</button><a class="btn light" href="#home">Home</a></div></div></section>`); }
   scrollTo(0, 0);
 }
-async function reload() { SITE = await api('content'); store.set('site', DEMO ? null : SITE); footer(); }
+async function reload() {
+  let s = null;
+  if (!DEMO && !(store.get('token') && adminish(store.get('role')))) try {   // the ready-made copy on GitHub: quick, and it does not mind a crowd
+    const r = await fetch('data/site.json?' + Math.floor(Date.now() / 60000)); if (r.ok) { s = await r.json(); s.fast = true; }
+  } catch { /* not there: ask Google */ }
+  SITE = s || await api('content'); SITE_V++; store.set('site', DEMO || SITE.preview ? null : SITE); dress();
+}
+function dress() {
+  paint(SITE.settings); footer(); $('#nav').style.display = $('#menu').style.display = SITE.closed ? 'none' : '';
+  editBar(); const b = $('#prev'); b.hidden = !SITE.preview; b.textContent = SITE.preview ? 'The website is closed. Only admins can see it. Open it from Staff login, Website text.' : '';
+}
 async function start() {
+  lightHero(); headerState();
   addEventListener('hashchange', route);
   if (DEMO) { await startDemo(); await reload(); return route(); }
   SITE = store.get('site');                                  // last seen copy first, so the page opens at once
-  if (SITE) { footer(); route(); } else if (location.hash === '#staff') route();
-  try { await reload(); const p = location.hash.slice(1) || 'home'; if (SECTIONS.includes(p)) { const y = scrollY; homePage(); scrollTo(0, y); if (p !== 'home') route(); } else if (!app.querySelector('form,.hero,.staff')) route(); }
-  catch (e) { if (!SITE) show(`<p class="wait">${h(e.message)}<br><br><button class="btn" onclick="location.reload()">Try again</button></p>`); }
+  const old = SITE && JSON.stringify(SITE); if (SITE) { dress(); route(); } else if (location.hash === '#staff') route();
+  try {
+    await reload();
+    if (location.hash === '#staff' || JSON.stringify(SITE) === old) return;
+    const typing = app.querySelector('form'), y = scrollY; if (typing && !SITE.closed) return;   // never wipe a form someone is filling
+    await route(); if (old) scrollTo({ top: y, behavior: 'instant' });
+  } catch (e) { if (!SITE && location.hash !== '#staff') { const l = $('#h-live'); if (l) l.innerHTML = `<div class="when"><span>${h(e.message)}</span></div><button class="btn gold" onclick="location.reload()">Try again</button>`; else show(`<p class="wait">${h(e.message)}<br><br><button class="btn" onclick="location.reload()">Try again</button></p>`); } }
 }
 const script = src => new Promise((y, n) => { const s = document.createElement('script'); s.src = src; s.onload = y; s.onerror = () => n(new Error('Could not load ' + src)); document.head.append(s); });
 async function startDemo() { await script('demo/google-mock.js'); await script('demo/backend.js'); await script('demo/seed.js'); G = makeGoogleMock(); BACK = makeBackend(G); seedDemo(); }
