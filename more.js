@@ -12,3 +12,19 @@ function nowBar() {
   const one = x => `<b>${x.id ? `<a href="#event-${h(x.id)}">${h(x.n)}</a>` : h(x.n)}</b>${x.v ? `, ${h(x.v)}` : ''}`;
   return `<div class="nowbar"><div class="wrap">${on.length ? `<span><i class="dot"></i>Started recently: ${on.map(one).join(' and ')}</span>` : ''}${next ? `<span>Next at ${h(clock(next.t))}: ${one(next)}</span>` : ''}</div></div>`;
 }
+
+/* People waiting on the "opening soon" page get the website by itself, without pressing refresh. */
+function watchOpen() {
+  setTimeout(async () => {
+    watchOpen(); if (DEMO || !SITE?.closed || document.hidden || location.hash === '#staff') return;
+    try { const r = await fetch('data/site.json?' + Math.floor(Date.now() / 15000)), s = r.ok && await r.json(); if (!s || s.closed || !SITE.closed) return; s.fast = true; SITE = s; SITE_V++; store.set('site', s); dress(); await route(); $('#home')?.classList.add('strike'); toast(S('festName') + ' is live. Welcome!'); } catch { /* next time */ }
+  }, 15000 + Math.random() * 10000);
+}
+watchOpen();
+
+/* an announcement an admin can put over the page. Each visitor sees it once. */
+function popup() {
+  if (SITE.closed || root.classList.contains('editing') || $('#stage') || $('#dlg').open || !/^#?(home)?$/.test(location.hash)) return;
+  const p = J(S('popup'), {}), key = JSON.stringify(p); if (p.on !== 'yes' || !p.title || store.get('pop') === key) return;
+  store.set('pop', key); dialog(`${p.image ? pic(p.image, '', 'popi') : ''}<h3>${h(p.title)}</h3>${p.text ? `<p class="prose">${h(p.text)}</p>` : ''}<div class="row">${p.link ? `<a class="btn gold" href="${h(p.link)}" target="_blank" rel="noopener">${h(p.label || 'Open')}</a>` : ''}<button type="button" class="btn light" data-close>Close</button></div>`);
+}

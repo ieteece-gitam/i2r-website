@@ -11,11 +11,12 @@ const day = iso => { if (!iso) return ''; const [y, m, d] = iso.slice(0, 10).spl
 const stamp = iso => iso ? new Date(iso).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '';
 const clock = t => { const m = /^(\d\d):(\d\d)$/.exec(t || ''); return m ? `${m[1] % 12 || 12}:${m[2]} ${m[1] < 12 ? 'AM' : 'PM'}` : t; };
 const rs = n => '₹' + Number(n || 0).toLocaleString('en-IN');
+const BUILD = '8';
 let SITE_V = 0, SITE = null, ME = null, G = null, BACK = null;
 
 /* ---------- server ---------- */
-const AGAIN = ['content', 'register', 'payInfo', 'submitPayment', 'pass', 'certCheck', 'file', 'me', 'gateList', 'verifyEntry', 'adminData', 'privateFile', 'putFile', 'seats', 'entryInfo', 'payOrder', 'payDone', 'payCheck', 'feedback', 'history'], BIG = ['register', 'submitPayment', 'putFile', 'payOrder', 'payDone'];
-const SYNC = ['saveSettings', 'saveEvent', 'saveSponsor', 'saveStaff', 'removeStaff', 'confirmPayments', 'decide', 'unverify', 'paperVerify', 'editEntry', 'addParticipant', 'setPhoto', 'retryMail', 'message', 'clearTests', 'restore'];
+const AGAIN = ['saveSettings', 'mailPreview', 'content', 'register', 'payInfo', 'submitPayment', 'pass', 'certCheck', 'file', 'me', 'gateList', 'verifyEntry', 'adminData', 'privateFile', 'putFile', 'seats', 'entryInfo', 'payOrder', 'payDone', 'payCheck', 'feedback', 'history'], BIG = ['register', 'submitPayment', 'putFile', 'payOrder', 'payDone'];
+const SYNC = ['cancelMessage', 'saveSettings', 'saveEvent', 'saveSponsor', 'saveStaff', 'removeStaff', 'confirmPayments', 'decide', 'unverify', 'paperVerify', 'editEntry', 'addParticipant', 'setPhoto', 'retryMail', 'message', 'clearTests', 'restore'];
 const adminish = r => r === 'admin' || r === 'limited';
 const keepMe = m => { ME = m; store.set('role', m.role); store.set('perms', m.perms || ''); };
 // Only decides what to show. The server checks every permission again.
@@ -23,15 +24,16 @@ const can = any => store.get('role') === 'admin' || (store.get('role') === 'limi
 let FRESH = 0;   // when the admin data last came along with a save
 class ApiError extends Error { constructor(m, code) { super(m); this.code = code; } }
 async function api(action, data = {}) {
-  const body = JSON.stringify({ action, data, token: store.get('token'), sync: adminish(ME?.role) && SYNC.includes(action) });
+  const both = adminish(ME?.role) && SYNC.includes(action); if (action === 'adminData') data = { ...data, have: A?.v };
+  const body = JSON.stringify({ action, data, token: store.get('token'), sync: both, have: both ? A?.v : undefined });
   for (let i = 0; ; i++) {
     let r;
     if (DEMO) { await wait(150); r = JSON.parse(BACK.doPost({ postData: { contents: body } }).getContent()); BACK.tick(); }
     else try {
-      const c = new AbortController(), t = setTimeout(() => c.abort(), 60000);
+      const c = new AbortController(), t = setTimeout(() => c.abort(), ['mailFile', 'upload'].includes(action) ? 300000 : 60000);
       r = await (await fetch(window.I2R_API, { method: 'POST', body, signal: c.signal })).json(); clearTimeout(t);
     } catch { r = { ok: false, code: 'NET', error: 'No connection to the server. Check your internet and try again.' }; }
-    if (r.all) { A = r.all; keepMe(A.me); FRESH = Date.now(); } else if (!['adminData', 'content', 'file', 'privateFile', 'seats', 'entryInfo', 'gateList'].includes(action)) FRESH = 0;
+    if (r.all) { merge(r.all); FRESH = Date.now(); } else if (!['adminData', 'content', 'file', 'privateFile', 'seats', 'entryInfo', 'gateList'].includes(action)) FRESH = 0;
     if (r.ok) return r.data;
     if (i === 1 && BIG.includes(action)) toast('Many people are using the site right now. You are in the queue. Keep this page open.');
     if (i < (BIG.includes(action) ? 7 : 3) && (r.code === 'BUSY' || (r.code === 'NET' && navigator.onLine && AGAIN.includes(action)))) { await wait(Math.min(9000, 900 * 2 ** i) + Math.random() * 1500); continue; }
@@ -39,6 +41,19 @@ async function api(action, data = {}) {
     throw new ApiError(r.error, r.code);
   }
 }
+
+/* The server sends only what changed. Everything else stays as this page already has it. */
+let A = null; const ROWS = { Registrations: ['regs', 'regId'], Entries: ['entries', 'entryId'] }, WAITING = [];
+function merge(n) {
+  const { patch = {}, ...rest } = n, old = JSON.stringify(A?.v); A = { ...A, ...rest };
+  for (const t in patch) { const [k, id] = ROWS[t], at = new Map(A[k].map((x, i) => [x[id], i])); A[k] = A[k].slice(); patch[t].forEach(x => at.has(x[id]) ? A[k][at.get(x[id])] = x : A[k].push(x)); }
+  if (patch.Registrations) A.joined = A.regs.reduce((t, r) => t + (r.status === 'confirmed' ? Number(r.people) : 0), 0);
+  if (WAITING.length) { A.settings = { ...A.settings }; WAITING.forEach(w => Object.assign(A.settings, w)); }   // changes still on their way
+  keepMe(A.me); return old !== JSON.stringify(A.v);
+}
+/* The staff pages are a big part of the code. Visitors never download them. */
+let STAFF = null;
+const staffCode = () => STAFF ||= Promise.all(['launch', 'staff', 'mail', 'cert', 'money', 'edit'].map(f => script(f + '.js?v=' + BUILD))).then(() => editBar()).catch(e => { STAFF = null; throw e; });
 
 /* ---------- files kept in Google Drive ---------- */
 const FILES = {};
@@ -59,7 +74,7 @@ function loadPics(root = document) {
   $$('img[data-file]', root).forEach(async im => {
     const id = im.dataset.file, link = SITE?.links?.[id]; im.removeAttribute('data-file');
     const slow = async () => { try { im.src = await fileData(id); } catch { im.remove(); } };
-    if (link) { im.onerror = () => { im.onerror = null; slow(); }; im.src = link; } else slow();
+    if (link && !FILES[id]) { im.onerror = () => { im.onerror = null; slow(); }; im.src = link; } else slow();
   });
 }
 async function download(name, data) {
@@ -121,7 +136,7 @@ async function route() {
   const p = decodeURIComponent(location.hash.slice(1)) || 'home'; let m;
   $('#foot').hidden = p === 'staff';
   try {
-    if (p === 'staff') await staffPage();
+    if (p === 'staff') { if (!STAFF) show('<p class="wait">Opening…</p>'); await staffCode(); await staffPage(); }
     else if (!SITE) return;
     else if (SITE.closed) closedPage();
     else if (SECTIONS.includes(p)) { if (!$('#events') || app.dataset.v !== String(SITE_V)) { homePage(); await wait(30); } p === 'home' ? scrollTo(0, 0) : $('#' + p)?.scrollIntoView(); return; }
@@ -137,6 +152,7 @@ async function route() {
   scrollTo(0, 0);
 }
 async function reload() {
+  if (A && SITE && window.localSite && can('content events sponsors')) return localSite();   // an admin's page already knows everything
   let s = null;
   if (!DEMO && !(store.get('token') && adminish(store.get('role')))) try {   // the ready-made copy on GitHub: quick, and it does not mind a crowd
     const r = await fetch('data/site.json?' + Math.floor(Date.now() / 60000)); if (r.ok) { s = await r.json(); s.fast = true; }
@@ -145,12 +161,13 @@ async function reload() {
 }
 function dress() {
   paint(SITE.settings); footer(); $('#nav').style.display = $('#menu').style.display = SITE.closed ? 'none' : '';
-  editBar(); const b = $('#prev'); b.hidden = !SITE.preview; b.textContent = SITE.preview ? 'The website is closed. Only admins can see it. Open it from Staff login, Website text.' : '';
+  window.editBar?.(); popup(); const b = $('#prev'); b.hidden = !SITE.preview; b.textContent = SITE.preview ? 'The website is closed. Only admins can see it. Open it from Staff login, Website text.' : '';
 }
 async function start() {
   lightHero(); headerState();
   addEventListener('hashchange', route);
-  if (DEMO) { await startDemo(); await reload(); return route(); }
+  if (store.get('token')) staffCode().catch(() => {});
+  if (DEMO) { await staffCode(); await startDemo(); await reload(); return route(); }
   SITE = store.get('site');                                  // last seen copy first, so the page opens at once
   const old = SITE && JSON.stringify(SITE); if (SITE) { dress(); route(); } else if (location.hash === '#staff') route();
   try {
@@ -160,5 +177,5 @@ async function start() {
     await route(); if (old) scrollTo({ top: y, behavior: 'instant' });
   } catch (e) { if (!SITE && location.hash !== '#staff') { const l = $('#h-live'); if (l) l.innerHTML = `<div class="when"><span>${h(e.message)}</span></div><button class="btn gold" onclick="location.reload()">Try again</button>`; else show(`<p class="wait">${h(e.message)}<br><br><button class="btn" onclick="location.reload()">Try again</button></p>`); } }
 }
-const script = src => new Promise((y, n) => { const s = document.createElement('script'); s.src = src; s.onload = y; s.onerror = () => n(new Error('Could not load ' + src)); document.head.append(s); });
+const script = src => new Promise((y, n) => { const s = document.createElement('script'); s.src = src; s.async = false; s.onload = y; s.onerror = () => n(new Error('Could not load ' + src)); document.head.append(s); });
 async function startDemo() { await script('demo/google-mock.js'); await script('demo/backend.js'); await script('demo/seed.js'); G = makeGoogleMock(); BACK = makeBackend(G); seedDemo(); }

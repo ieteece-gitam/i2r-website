@@ -1,6 +1,6 @@
 /* Stand-ins for Google services, so the real backend code can run in a browser demo and in tests. Not used on the live site. */
 function makeGoogleMock() {
-  const G = { mails: [], files: {}, quota: 1500, clock: null };
+  const G = { trips: { open: 0, read: 0, cells: 0, write: 0 }, allowShare: false, mails: [], files: {}, quota: 1500, clock: null };
   const K = []; { let n = 2; const f = x => ((x - Math.floor(x)) * 2 ** 32) | 0; while (K.length < 64) { let p = true; for (let i = 2; i * i <= n; i++) if (n % i === 0) p = false; if (p) K.push(f(Math.cbrt(n))); n++; } }
   function sha256(str) {
     const b = typeof str === 'string' ? [...new TextEncoder().encode(str)] : [...str], l = b.length * 8; b.push(128); while (b.length % 64 !== 56) b.push(0);
@@ -50,18 +50,18 @@ function makeGoogleMock() {
     const s = { d: [], max: 1000 };
     return Object.assign(s, {
       getName: () => name, getLastRow: () => s.d.length, setFrozenRows() {}, deleteRow(n) { s.d.splice(n - 1, 1); },
-      getDataRange: () => ({ getDisplayValues: () => s.d.length ? s.d.map(r => r.slice()) : [['']] }),
+      getDataRange: () => ({ getDisplayValues: () => (G.trips.read++, G.trips.cells += s.d.length * (s.d[0] || []).length, s.d.length ? s.d.map(r => r.slice()) : [['']]) }),
       getMaxRows: () => s.max, insertRowsAfter(a, n) { s.max += n; },
-      getRange: (r, c, h, w) => { if (r + h - 1 > s.max) throw new Error('outside the sheet'); return { setNumberFormat() { return this; }, clearContent() { for (let i = 0; i < h; i++) s.d[r - 1 + i] = s.d[r - 1 + i].map(() => ''); while (s.d.length && !s.d.at(-1).join('')) s.d.pop(); }, setValues(v) { if (v.length !== h || v.some(x => x.length !== w)) throw new Error('bad range'); v.forEach((row, i) => { s.d[r - 1 + i] = s.d[r - 1 + i] || []; row.forEach((x, j) => { s.d[r - 1 + i][c - 1 + j] = put(x); }); }); return this; } }; }
+      getRange: (r, c, h, w) => { if (r + h - 1 > s.max) throw new Error('outside the sheet'); return { setNumberFormat() { return this; }, clearContent() { for (let i = 0; i < h; i++) s.d[r - 1 + i] = s.d[r - 1 + i].map(() => ''); while (s.d.length && !s.d.at(-1).join('')) s.d.pop(); }, setValues(v) { G.trips.write++; if (v.length !== h || v.some(x => x.length !== w)) throw new Error('bad range'); v.forEach((row, i) => { s.d[r - 1 + i] = s.d[r - 1 + i] || []; row.forEach((x, j) => { s.d[r - 1 + i][c - 1 + j] = put(x); }); }); return this; } }; }
     });
   };
-  const books = {};
+  const books = G.books = {};
   const book = name => { const id = uuid(), sh = [sheet('Sheet1')], b = { getId: () => id, getUrl: () => 'https://docs.google.com/spreadsheets/', getSheetByName: n => sh.find(s => s.getName() === n) || null, insertSheet: n => { const s = sheet(n); sh.push(s); return s; }, deleteSheet: x => sh.splice(sh.indexOf(x), 1) }; books[id] = b; G.files[id] = file(id, blob([], 'sheet', name)); return b; };
   const iter = a => { let i = 0; return { hasNext: () => i < a.length, next: () => a[i++] }; };
-  function file(id, b) { const born = Date.now(); return { getId: () => id, getName: () => b.getName(), getBlob: () => b, getDateCreated: () => new Date(born), setSharing() { throw new Error('blocked by the college'); }, moveTo() {}, setTrashed() { delete G.files[id]; }, makeCopy: (n, f) => { const x = file(uuid(), blob([], 'sheet', n)); G.files[x.getId()] = x; f.items.push(x); } }; }
+  function file(id, b) { const born = Date.now(); return { getId: () => id, getName: () => b.getName(), getBlob: () => b, getDateCreated: () => new Date(born), setSharing() { if (!G.allowShare) throw new Error('blocked by the college'); }, moveTo() {}, setTrashed() { delete G.files[id]; }, makeCopy: (n, f) => { const x = file(uuid(), blob([], 'sheet', n)); G.files[x.getId()] = x; f.items.push(x); } }; }
   const folders = {};
   const folder = name => { const id = uuid(), subs = [], f = { items: [], getId: () => id, getName: () => name, getFoldersByName: n => iter(subs.filter(s => s.getName() === n)), createFolder: n => { const s = folder(n); subs.push(s); return s; }, createFile: b => { const x = file(uuid(), b); G.files[x.getId()] = x; f.items.push(x); return x; }, getFiles: () => iter(f.items.slice()) }; folders[id] = f; return f; };
-  G.SpreadsheetApp = { create: book, openById: id => books[id], flush() {} };
+  G.SpreadsheetApp = { create: book, openById: id => (G.trips.open++, books[id]), flush() {} };
   G.DriveApp = { Access: {}, Permission: {}, createFolder: folder, getFolderById: id => folders[id], getFileById: id => { if (!G.files[id]) throw new Error('no file'); return G.files[id]; } };
   G.MailApp = { getRemainingDailyQuota: () => G.quota, sendEmail: m => { if (G.failMail) throw new Error('Mail service down'); G.quota--; G.mails.push({ ...m, at: Date.now() }); } };
   G.ContentService = { MimeType: { JSON: 1 }, createTextOutput: t => ({ getContent: () => t, setMimeType() { return this; } }) };

@@ -2310,7 +2310,10 @@ var MAX_ADMINS = 2;
 var MAIL_RESERVE = 60;        // emails kept free every day for staff login codes
 var SESSION_HOURS = 12;
 var GITHUB_REPO = 'ieteece-gitam/i2r-website';   // where the fast public copy of the site content is kept
-var VERSION = '5';
+var VERSION = '6';
+var SITE_LINK = 'https://ieteece-gitam.github.io/i2r-website/';   // used in emails until the website link is saved
+var CHAPTER = 'IETE Student Chapter, Department of EECE, GITAM School of Core Engineering, GITAM (Deemed to be University), Visakhapatnam';
+var ADDRESS = 'Gandhi Nagar, Rushikonda, Visakhapatnam, Andhra Pradesh 530045';
 
 var TABLES = {
   Settings: ['key', 'value'],
@@ -2325,7 +2328,8 @@ var TABLES = {
   Staff: ['email', 'name', 'role', 'events', 'added', 'perms'],
   Feedback: ['id', 'time', 'who', 'eventId', 'stars', 'comment'],
   Files: ['id', 'name', 'access', 'mime', 'link', 'created'],
-  Outbox: ['id', 'created', 'to', 'subject', 'type', 'payload', 'status', 'tries', 'error', 'sentAt'],
+  Outbox: ['id', 'created', 'to', 'subject', 'type', 'payload', 'status', 'tries', 'error', 'sentAt', 'batch', 'after'],
+  Messages: ['id', 'created', 'who', 'audience', 'subject', 'payload', 'after', 'total', 'status'],
   Log: ['time', 'who', 'action', 'target', 'detail', 'id', 'name', 'area', 'changes', 'undo']
 };
 // What a limited admin can be allowed to do. A full admin (role "admin") can do everything.
@@ -2372,12 +2376,15 @@ var ACTIONS = {
   editEntry: { fn: editEntry_, role: 'admin', perm: 'people', lock: true },
   setPhoto: { fn: setPhoto_, role: 'admin', perm: 'people', lock: true },
   addParticipant: { fn: addParticipant_, role: 'admin', perm: 'people', lock: true },
-  upload: { fn: upload_, role: 'admin', perm: 'content events sponsors certs', lock: true },
+  upload: { fn: upload_, role: 'admin', perm: 'content events sponsors certs' },
   privateFile: { fn: privateFile_, role: 'admin', perm: 'people payments' },
   certPrepare: { fn: certPrepare_, role: 'admin', perm: 'certs', lock: true },
   certSend: { fn: certSend_, role: 'admin', perm: 'certs', lock: true },
   retryMail: { fn: retryMail_, role: 'admin', perm: 'message people payments certs', lock: true },
   message: { fn: message_, role: 'admin', perm: 'message', lock: true },
+  mailFile: { fn: mailFile_, role: 'admin', perm: 'message' },
+  mailPreview: { fn: mailPreview_, role: 'admin', perm: 'message' },
+  cancelMessage: { fn: cancelMessage_, role: 'admin', perm: 'message', lock: true },
   publishNow: { fn: function () { return publish_(true); }, role: 'admin' },
   clearTests: { fn: clearTests_, role: 'admin', owner: true, lock: true },
   history: { fn: history_, role: 'admin', perm: 'history' },
@@ -2391,12 +2398,12 @@ function doGet() {
 }
 
 function doPost(e) {
-  var out;
+  var out; MEMO = {};
   try {
     if (prop_('VERSION') !== VERSION) fail_('The website is being updated. Admin: open Google Apps Script, choose "setup" and press Run.', 'SETUP');
     var req = JSON.parse(e.postData.contents);
     out = { ok: true, data: route_(req) };
-    if (req.sync) out.all = adminData_({}, auth_(req.token, 'admin'));   // saves the admin page a second trip
+    if (req.sync) out.all = adminData_({ have: req.have }, auth_(req.token, 'admin'));   // saves the admin page a second trip
   } catch (err) {
     var known = err && err.user;
     if (!known) console.error(err && err.stack || err);
@@ -2416,11 +2423,12 @@ function route_(req) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(8000)) fail_('Many people are registering at this moment. Please try again in a minute.', 'BUSY');
   try {
-    MEMO = {};
+    MEMO = { locked: true };
     if (a.role) user = allowed_(req.token, a);
     return a.fn(req.data || {}, user, req);
   } finally {
-    SpreadsheetApp.flush();
+    written_();
+    MEMO.locked = false;
     lock.releaseLock();
   }
 }
@@ -2431,21 +2439,47 @@ function fail_(msg, code) { var e = new Error(msg); e.user = true; e.code = code
 var MEMO = {};
 function prop_(k, v) {
   var p = PropertiesService.getScriptProperties();
-  if (v === undefined) return p.getProperty(k);
+  if (v === undefined) { if (!MEMO.props) MEMO.props = p.getProperties(); return k in MEMO.props ? MEMO.props[k] : null; }   // all at once: one trip instead of ten
   if (v === null) p.deleteProperty(k); else p.setProperty(k, String(v));
+  if (MEMO.props) { if (v === null) delete MEMO.props[k]; else MEMO.props[k] = String(v); }
 }
 function book_() { return MEMO.book || (MEMO.book = SpreadsheetApp.openById(prop_('SHEET_ID'))); }
-function table_(name) {
+function sh_(name) { if (!MEMO.sh) MEMO.sh = {}; return MEMO.sh[name] || (MEMO.sh[name] = book_().getSheetByName(name)); }
+/* Opening the Google Sheet is the slowest thing here. So every table has a version, which changes after each save:
+   small tables that rarely change are remembered under their version, and the admin page asks only for tables whose version is new. */
+var REMEMBER = ['Settings', 'Events', 'Sponsors', 'Staff', 'Files'];
+function ver_(name) {
+  var c = CacheService.getScriptCache(), v = c.get('v_' + name);
+  if (!v) { v = uid_().slice(0, 10); c.put('v_' + name, v, 21600); }
+  return v;
+}
+function touch_(name, row) {                                  // remembers what this request changed
+  if (!MEMO.was) { MEMO.was = {}; MEMO.rows = {}; }
+  if (!(name in MEMO.was)) { MEMO.was[name] = ver_(name); MEMO.rows[name] = []; }
+  if (!row) MEMO.rows[name] = null; else if (MEMO.rows[name] && MEMO.rows[name].indexOf(row) < 0) MEMO.rows[name].push(row);
+  MEMO.open = MEMO.open || {}; MEMO.open[name] = 1;
+  if (!MEMO.locked) written_();
+}
+function written_() {                                         // first the sheet, then the new version: nobody can remember an old copy as new
+  SpreadsheetApp.flush();
+  for (var k in MEMO.open || {}) CacheService.getScriptCache().put('v_' + k, uid_().slice(0, 10), 21600);
+  MEMO.open = {};
+}
+function table_(name, fresh) {
   if (MEMO[name]) return MEMO[name];
-  var sh = book_().getSheetByName(name), v = sh.getDataRange().getDisplayValues(), head = v[0];
+  var small = REMEMBER.indexOf(name) >= 0, c = CacheService.getScriptCache(), key = small ? 't_' + name + '_' + ver_(name) : '', hit = small && !fresh ? c.get(key) : null;
+  if (hit) { MEMO[name] = JSON.parse(hit); MEMO[name].old = true; return MEMO[name]; }
+  var v = sh_(name).getDataRange().getDisplayValues(), head = v[0];
   var rows = [];
   for (var i = 1; i < v.length; i++) {
     if (!v[i].join('')) continue;
     var o = { _row: i + 1 };
-    for (var c = 0; c < head.length; c++) o[head[c]] = v[i][c].replace(/^'(?=[=+\-@'])/, '');
+    for (var c2 = 0; c2 < head.length; c2++) o[head[c2]] = v[i][c2].replace(/^'(?=[=+\-@'])/, '');
     rows.push(o);
   }
-  return (MEMO[name] = { sh: sh, head: head, rows: rows, last: v.length });
+  MEMO[name] = { head: head, rows: rows, last: v.length };
+  if (small) try { c.put(key, JSON.stringify(MEMO[name]), 600); } catch (e) { /* too large to remember: fine */ }
+  return MEMO[name];
 }
 function rows_(name) { return table_(name).rows; }
 function find_(name, key, val) {
@@ -2457,23 +2491,34 @@ function find_(name, key, val) {
 function cell_(v) { v = v === null || v === undefined ? '' : String(v); return /^[=+\-@']/.test(v) ? "'" + v : v; }
 function insert_(name, list) {
   if (!list.length) return;
-  var t = table_(name), start = t.last + 1;
-  var vals = list.map(function (o) { return t.head.map(function (h) { return cell_(o[h]); }); });
-  var need = start + vals.length - 1 - t.sh.getMaxRows();     // a new sheet has only 1000 rows
-  if (need > 0) t.sh.insertRowsAfter(t.sh.getMaxRows(), need + 500);
-  t.sh.getRange(start, 1, vals.length, t.head.length).setNumberFormat('@').setValues(vals);
+  var t = MEMO[name], sh = sh_(name), head = t ? t.head : json_(prop_('HEADS'), {})[name];      // adding a line does not need the whole table
+  if (!head) { t = table_(name); head = t.head; }
+  var start = (t && !t.old ? t.last : sh.getLastRow()) + 1;
+  var vals = list.map(function (o) { return head.map(function (h) { return cell_(o[h]); }); });
+  var need = start + vals.length - 1 - sh.getMaxRows();       // a new sheet has only 1000 rows
+  if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need + 500);
+  sh.getRange(start, 1, vals.length, head.length).setNumberFormat('@').setValues(vals);
   list.forEach(function (o, i) {
     var r = { _row: start + i };
-    t.head.forEach(function (h) { r[h] = o[h] === null || o[h] === undefined ? '' : String(o[h]); });
-    t.rows.push(r);
+    head.forEach(function (h) { r[h] = o[h] === null || o[h] === undefined ? '' : String(o[h]); });
+    if (t) t.rows.push(r);
+    touch_(name, r);
   });
-  t.last += list.length;
+  if (t) t.last = start + list.length - 1;
 }
 function update_(name, row, patch) {
   var t = table_(name);
+  if (t.old) {                                                // this came from memory: read the real line before writing over it
+    var id = t.head[0], key = row[id]; delete MEMO[name]; t = table_(name, true);
+    var at = -1; t.rows.forEach(function (x, i) { if (x[id] === key) at = i; });
+    if (at < 0) fail_('This was changed by someone else just now. Please try again.');
+    for (var f in t.rows[at]) row[f] = t.rows[at][f];
+    t.rows[at] = row;
+  }
   for (var k in patch) row[k] = patch[k] === null || patch[k] === undefined ? '' : String(patch[k]);
-  t.sh.getRange(row._row, 1, 1, t.head.length).setNumberFormat('@')
+  sh_(name).getRange(row._row, 1, 1, t.head.length).setNumberFormat('@')
     .setValues([t.head.map(function (h) { return cell_(row[h]); })]);
+  touch_(name, row);
 }
 function clean_(row) { var o = {}; for (var k in row) if (k !== '_row') o[k] = row[k]; return o; }
 
@@ -2516,6 +2561,7 @@ function esc_(s) {
   });
 }
 function json_(s, d) { try { return s ? JSON.parse(s) : d; } catch (e) { return d; } }
+function mix_(hex, to, k) { return '#' + [1, 3, 5].map(function (i) { var v = parseInt(hex.slice(i, i + 2), 16); return ('0' + Math.round(v + (to - v) * k).toString(16)).slice(-2); }).join(''); }
 function limit_(key, max, seconds, msg) {
   var c = CacheService.getScriptCache(), n = Number(c.get('lim_' + key) || 0);
   if (n >= max) fail_(msg || 'Too many tries. Please wait a few minutes.', 'LIMIT');
@@ -2542,7 +2588,7 @@ var NAMES = {
   festName: 'Fest name', tagline: 'Tagline', intro: 'Line under the logo', about: 'About the fest', startDate: 'First day', endDate: 'Last day', venue: 'Venue', notice: 'Notice', registrationOpen: 'Registration for all events', siteUrl: 'Website link',
   siteOpen: 'Website open', closedNote: 'Words while closed', colorMain: 'Main colour', colorLight: 'Light colour', colorAccent: 'Highlight colour', upiId: 'UPI ID', upiName: 'UPI name', upiQr: 'UPI QR picture', holdMinutes: 'Seat hold (minutes)', checkTime: 'Payment check time', confirmHours: 'Confirm within (hours)',
   refundPolicy: 'Refund rules', privacy: 'Privacy', contactEmail: 'Contact email', instagram: 'Instagram', facebook: 'Facebook', brochure: 'Student brochure', sponsorBrochure: 'Sponsorship brochure', stats: 'Numbers', schedule: 'Schedule', needId: 'Ask for ID card', people: 'Team', faq: 'Questions', gallery: 'Photos', winners: 'Winners', certs: 'Certificate design', words: 'Page words and pictures', payMode: 'Payment method', remindDay: 'Day-before reminder',
-  name: 'Name', short: 'Short line', description: 'About', rules: 'Rules', date: 'Date', time: 'Time', poster: 'Poster', fee: 'Fee', feePer: 'Fee is per', mode: 'Who can join', minTeam: 'Smallest team', maxTeam: 'Largest team', seats: 'Seats', status: 'Status', questions: 'Form questions', whatsapp: 'WhatsApp link', order: 'Position', code: 'Ticket code', closeAt: 'Registration closes', tier: 'Type', logo: 'Logo', link: 'Website', role: 'Role', events: 'Events', perms: 'Access', email: 'Email', college: 'College', roll: 'Registration number', phone: 'Phone'
+  name: 'Name', short: 'Short line', description: 'About', rules: 'Rules', date: 'Date', time: 'Time', poster: 'Poster', fee: 'Fee', feePer: 'Fee is per', mode: 'Who can join', minTeam: 'Smallest team', maxTeam: 'Largest team', seats: 'Seats', status: 'Status', questions: 'Form questions', whatsapp: 'WhatsApp link', order: 'Position', code: 'Ticket code', closeAt: 'Registration closes', tier: 'Type', logo: 'Logo', link: 'Website', role: 'Role', events: 'Events', perms: 'Access', popup: 'Announcement', sizeTop: 'Size of leaders photos', sizeMid: 'Size of faculty photos', hide: 'Hidden parts of the home page', address: 'Address', footer: 'Name at the bottom', z: 'Photo zoom', x: 'Photo left or right', y: 'Photo up or down', email: 'Email', college: 'College', roll: 'Registration number', phone: 'Phone'
 };
 function plain_(v, other) {                                   // what a person can read: pictures become words
   v = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
@@ -2600,7 +2646,7 @@ function maxNum_(name, key, re) {
   return rows_(name).reduce(function (m, r) { var x = re.exec(r[key]); return x ? Math.max(m, Number(x[1])) : m; }, 0);
 }
 function pad_(n, w) { n = String(n); while (n.length < w) n = '0' + n; return n; }
-function changed_(kind) { CacheService.getScriptCache().remove('content'); prop_(kind === 'seats' ? 'DIRTY_SEATS' : 'DIRTY', '1'); }
+function changed_(kind) { CacheService.getScriptCache().remove('content'); prop_(kind === 'seats' ? 'DIRTY_SEATS' : 'DIRTY', Date.now()); }
 
 /* ---------- settings ---------- */
 var DEFAULTS = {
@@ -2618,7 +2664,7 @@ var DEFAULTS = {
   contactEmail: 'iete.ece@gitam.in', instagram: 'https://www.instagram.com/iete_gitam', facebook: 'https://www.facebook.com/IETEGU',
   brochure: '', sponsorBrochure: 'files/iSquareR-2K27-sponsorship-brochure.pdf',
   stats: '[{"value":"420","label":"entries in 2K24"},{"value":"120","label":"entries from other colleges"},{"value":"64","label":"teams in Tech Expo"},{"value":"143","label":"workshop seats filled"}]',
-  schedule: '[]', contacts: '[]', needId: 'yes', words: '{}', payMode: 'manual', winners: '[]', remindDay: 'no',
+  schedule: '[]', contacts: '[]', needId: 'yes', words: '{}', payMode: 'manual', winners: '[]', remindDay: 'no', popup: '{}',
   people: JSON.stringify([
     ['Leadership', 'Prof. P. Bharani Chandra Kumar', 'Chair. Director, GITAM School of Core Engineering'],
     ['Leadership', 'Dr. Amanapu Ch. Sudhir', 'Co-Chair. HoD, Department of EECE'],
@@ -3038,24 +3084,46 @@ function certSend_(d, user) {
 
 /* ---------- admin: content ---------- */
 function adminData_(d, user) {
-  var s = settings_(), full = can_(user, 'people payments'), some = full || can_(user, 'gate certs message'), n = {}, c = 0;
-  return {
-    me: user, settings: s, events: rows_('Events').map(clean_), sponsors: rows_('Sponsors').map(clean_), links: links_(),
-    staff: can_(user, 'leads') ? rows_('Staff').map(clean_) : [], joined: rows_('Registrations').reduce(function (t, r) { return t + (r.status === 'confirmed' ? Number(r.people) : 0); }, 0),
-    regs: !some ? [] : rows_('Registrations').map(function (r) { var o = clean_(r); delete o.key; delete o.reqId; return full ? o : { regId: o.regId, eventId: o.eventId, status: o.status, amount: o.amount, people: o.people, teamName: o.teamName, created: o.created, submittedAt: o.submittedAt }; }),
-    entries: !some ? [] : rows_('Entries').map(function (e) { var o = clean_(e); if (full) return o; if (!can_(user, 'certs')) o.email = n[o.email] = n[o.email] || 'p' + (++c); ['phone', 'idCard', 'photo', 'certFile'].forEach(function (k) { delete o[k]; }); return o; }),
-    feedback: rows_('Feedback').slice(-400).map(function (f) { return { eventId: f.eventId, stars: f.stars, comment: f.comment, time: f.time }; }),
-    mail: !full && !can_(user, 'message certs') ? [] : rows_('Outbox').filter(function (m) { return m.status !== 'sent' && m.status !== 'skipped'; }).map(function (m) { return { id: m.id, to: m.to, subject: m.subject, status: m.status, error: m.error, created: m.created }; }),
-    mailSent: rows_('Outbox').filter(function (m) { return m.status === 'sent'; }).length,
-    mailLeft: MailApp.getRemainingDailyQuota(),
-    lastTick: prop_('LAST_TICK') || '', lastBackup: prop_('LAST_BACKUP') || '',
-    online: { keys: !!rzKeys_(), test: /^rzp_test_/.test(prop_('RAZORPAY_KEY_ID') || ''), on: online_(), error: prop_('PAY_ERROR') || '' },
-    fast: { on: !!prop_('GITHUB_TOKEN'), error: prop_('PUBLISH_ERROR') || '', at: prop_('PUBLISHED_AT') || '', waiting: !!prop_('DIRTY') },
-    sheetUrl: user.role === 'admin' ? book_().getUrl() : ''
+  var full = can_(user, 'people payments'), some = full || can_(user, 'gate certs message'), have = d.have || {}, who = '~' + user.role + user.perms, o = { v: {}, patch: {} };
+  var regOut = function (r) { var x = clean_(r); delete x.key; delete x.reqId; return full ? x : { regId: x.regId, eventId: x.eventId, status: x.status, amount: x.amount, people: x.people, teamName: x.teamName, created: x.created, submittedAt: x.submittedAt }; };
+  // Sends a table only when this browser does not have its newest version. After a save, only the changed lines are sent.
+  var part = function (table, fill, line) {
+    var v = ver_(table) + who, t = MEMO.was && table in MEMO.was ? MEMO.rows[table] : null; o.v[table] = v;
+    if (have[table] === v) return;
+    if (line && t && t.length < 300 && have[table] === MEMO.was[table] + who) o.patch[table] = t.map(line); else fill();
   };
+  part('Settings', function () { o.settings = settings_(); });
+  part('Events', function () { o.events = rows_('Events').map(clean_); });
+  part('Sponsors', function () { o.sponsors = rows_('Sponsors').map(clean_); });
+  part('Files', function () { o.links = links_(); });
+  part('Staff', function () { o.staff = can_(user, 'leads') ? rows_('Staff').map(clean_) : []; });
+  part('Feedback', function () { o.feedback = rows_('Feedback').slice(-400).map(function (f) { return { eventId: f.eventId, stars: f.stars, comment: f.comment, time: f.time }; }); });
+  part('Registrations', function () {
+    o.joined = rows_('Registrations').reduce(function (t, r) { return t + (r.status === 'confirmed' ? Number(r.people) : 0); }, 0);
+    o.regs = some ? rows_('Registrations').map(regOut) : [];
+  }, full ? regOut : null);
+  part('Entries', function () {
+    var n = {}, c = 0;
+    o.entries = !some ? [] : rows_('Entries').map(function (e) { var x = clean_(e); if (full) return x; if (!can_(user, 'certs')) x.email = n[x.email] = n[x.email] || 'p' + (++c); ['phone', 'idCard', 'photo', 'certFile'].forEach(function (k) { delete x[k]; }); return x; });
+  }, full ? clean_ : null);
+  part('Outbox', function () {
+    var box = rows_('Outbox'), by = {};
+    o.mail = !full && !can_(user, 'message certs') ? [] : box.filter(function (m) { return m.status === 'failed' || m.status === 'sending' || (m.status === 'queued' && !m.after); }).map(function (m) { return { id: m.id, to: m.to, subject: m.subject, status: m.status, error: m.error, created: m.created }; });
+    o.mailSent = box.filter(function (m) { return m.status === 'sent'; }).length;
+    box.forEach(function (m) { if (m.batch) { var b = by[m.batch] = by[m.batch] || {}; b[m.status] = (b[m.status] || 0) + 1; } });
+    o.batches = !can_(user, 'message') ? [] : rows_('Messages').slice(-60).reverse().map(function (m) { return { id: m.id, created: m.created, who: m.who, audience: m.audience, subject: m.subject, payload: m.payload, after: m.after, total: m.total, status: m.status, count: by[m.id] || {} }; });
+    o.mailLeft = MailApp.getRemainingDailyQuota();
+  });
+  o.me = user; o.lastTick = prop_('LAST_TICK') || ''; o.lastBackup = prop_('LAST_BACKUP') || '';
+  o.online = { keys: !!rzKeys_(), test: /^rzp_test_/.test(prop_('RAZORPAY_KEY_ID') || ''), on: online_(), error: prop_('PAY_ERROR') || '' };
+  o.fast = { on: !!prop_('GITHUB_TOKEN'), error: prop_('PUBLISH_ERROR') || '', at: prop_('PUBLISHED_AT') || '', waiting: !!prop_('DIRTY') };
+  o.sheetUrl = user.role === 'admin' ? 'https://docs.google.com/spreadsheets/d/' + prop_('SHEET_ID') + '/edit' : '';
+  return o;
 }
 function saveSettings_(d, user) {
-  var changes = d.settings || {}, names = [], diffs = [], was = {};
+  var changes = d.settings || {}, names = [], diffs = [], was = {}, base = d.base || {};
+  if (d.words) { changes.words = json_(settings_().words, {}); for (var w in d.words) if (d.words[w] === '') delete changes.words[w]; else changes.words[w] = text_(d.words[w], 2000, 'Text'); }
+  for (var g in base) if (base[g] !== settings_()[g] && settings_()[g] !== (typeof changes[g] === 'string' ? changes[g].trim() : JSON.stringify(changes[g]))) fail_('Another admin changed this at the same time, so yours was not saved. The page now shows the newest version. Please do your change again.', 'STALE');
   for (var k in changes) {
     if (!(k in DEFAULTS)) fail_('Unknown setting: ' + k);
     if (user.role !== 'admin' && (OWNER_SETTINGS.indexOf(k) >= 0 || !can_(user, k === 'certs' ? 'certs' : 'content'))) fail_('You were not given access to change "' + (NAMES[k] || k) + '". Ask a full admin.', 'ROLE');
@@ -3069,6 +3137,7 @@ function saveSettings_(d, user) {
     if (/^color/.test(k) && !/^#[0-9a-f]{6}$/i.test(v)) fail_('Choose a correct colour.');
     if (k === 'payMode' && v === 'razorpay' && !rzKeys_()) fail_('Add the Razorpay keys in Google Apps Script first. The steps are in README.');
     if (k === 'siteOpen' && v !== 'yes' && v !== 'no') fail_('Choose open or closed.');
+    if (k === 'popup') { var pop = json_(v, {}); if (pop.link) url_(pop.link, 'Link of the announcement'); }
     if (k === 'contactEmail') v = email_(v, 'Contact email');
     if (['siteUrl', 'instagram', 'facebook'].indexOf(k) >= 0) v = url_(v, k);
     var row = find_('Settings', 'key', k), before = settings_()[k];
@@ -3164,7 +3233,9 @@ function removeStaff_(d, user) {
   if (!s) fail_('Not found.');
   if (user.role !== 'admin' && s.role !== 'lead') fail_('Only a full admin can remove admins.', 'ROLE');
   if (s.email === user.email) fail_('You cannot remove yourself. Ask the other admin.');
-  table_('Staff').sh.deleteRow(s._row);
+  delete MEMO.Staff;                                          // the real line number, read fresh, never from memory
+  var at = table_('Staff', true).rows.filter(function (x) { return x.email === s.email; })[0];
+  if (at) { sh_('Staff').deleteRow(at._row); touch_('Staff'); }
   delete MEMO.Staff;
   log_(user.email, 'Staff removed', s.name + ' (' + s.email + ')', s.role);
   if (s.role !== 'lead') tellOwners_('Admin removed: ' + s.name, user.name + ' removed ' + s.name + ' (' + s.email + ').');
@@ -3177,23 +3248,27 @@ function folder_(name) {
   return it.hasNext() ? it.next() : root.createFolder(name);
 }
 function saveFile_(dataUrl, name, access, types, maxMb) {
-  var m = /^data:([\w\/+.\-]+);base64,([A-Za-z0-9+\/=]+)$/.exec(String(dataUrl || ''));
+  dataUrl = String(dataUrl || ''); var cut = dataUrl.indexOf(','), m = /^data:([\w\/+.\-]+)(?:;codecs=[^;,]*)?;base64$/.exec(dataUrl.slice(0, Math.max(0, cut)));
   if (!m || types.indexOf(m[1]) < 0) fail_('This kind of file is not accepted.');
-  if (m[2].length * 0.75 > maxMb * 1048576) fail_('The file is too large. Maximum ' + maxMb + ' MB.');
-  var file = folder_(access === 'public' ? 'Website files' : name.slice(-4) === '.pdf' ? 'Certificates' : 'Payment screenshots')
-    .createFile(Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], name));
+  if ((dataUrl.length - cut) * 0.75 > maxMb * 1048576) fail_('The file is too large. Maximum ' + maxMb + ' MB.');
+  var bytes; try { bytes = Utilities.base64Decode(dataUrl.slice(cut + 1)); } catch (e) { fail_('This file could not be read.'); }
+  var video = m[1].indexOf('video/') === 0, file = folder_(access === 'mail' ? 'Message files' : access === 'public' ? 'Website files' : name.slice(-4) === '.pdf' ? 'Certificates' : 'Payment screenshots')
+    .createFile(Utilities.newBlob(bytes, m[1], name));
   var link = '';
-  if (access === 'public' && m[1].indexOf('image/') === 0) {
+  if (video) {
+    try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); link = 'https://drive.google.com/file/d/' + file.getId() + '/view'; }
+    catch (e) { file.setTrashed(true); fail_('This Google account is not allowed to share videos. Put the video on YouTube and paste its link instead.'); }
+  } else if (access === 'public' && m[1].indexOf('image/') === 0 && !prop_('GITHUB_TOKEN')) {
     try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); link = 'https://lh3.googleusercontent.com/d/' + file.getId() + '=w1400'; }
     catch (e) { link = ''; }                                  // college blocks outside sharing: the site loads it through "file" instead
   }
-  insert_('Files', [{ id: file.getId(), name: name, access: access, mime: m[1], link: link, created: now_() }]);
-  return file.getId();
+  var row = { id: file.getId(), name: name, access: access, mime: m[1], link: link, created: now_() };
+  if (!lockDo_(function () { insert_('Files', [row]); return true; })) fail_('The website is busy. Please try again in a minute.', 'BUSY');
+  return row.id;
 }
-function upload_(d, user) {
+function upload_(d, user) {                                   // the slow part, saving to Drive, does not hold up anyone else
   var id = saveFile_(d.data, text_(d.name, 120, 'File name', true), 'public', ['image/jpeg', 'image/png', 'application/pdf'], 12);
-  log_(user.email, 'File uploaded', d.name, id);
-  changed_();
+  lockDo_(function () { log_(user.email, 'File uploaded', d.name, id); });
   return { id: id };
 }
 function readFile_(f) { return { name: f.name, data: 'data:' + f.mime + ';base64,' + Utilities.base64Encode(DriveApp.getFileById(f.id).getBlob().getBytes()) }; }
@@ -3266,9 +3341,9 @@ function clearTests_(d, user) {
   if (settings_().siteOpen === 'yes') fail_('Close the website first. This removes every registration.');
   DriveApp.getFileById(prop_('SHEET_ID')).makeCopy('Before clearing ' + now_().slice(0, 16).replace(':', '.'), folder_('Backups'));
   var n = rows_('Registrations').length;
-  ['Registrations', 'Entries', 'People', 'Outbox'].forEach(function (t) {
-    var x = table_(t); if (x.last > 1) x.sh.getRange(2, 1, x.last - 1, x.head.length).clearContent();
-    delete MEMO[t];
+  ['Registrations', 'Entries', 'People', 'Outbox', 'Messages'].forEach(function (t) {
+    var x = table_(t); if (x.last > 1) sh_(t).getRange(2, 1, x.last - 1, x.head.length).clearContent();
+    delete MEMO[t]; touch_(t);
   });
   log_(user.email, 'All registrations cleared', String(n), 'A backup copy is in Drive, Backups');
   tellOwners_('All registrations were cleared', user.name + ' (' + user.email + ') cleared ' + n + ' registrations. A backup copy is in Drive, Backups.');
@@ -3408,12 +3483,13 @@ function publish_(now) {
     tree.push({ path: 'data/site.json', mode: '100644', type: 'blob', content: text }, { path: '.nojekyll', mode: '100644', type: 'blob', content: '\n' });
     var base = gh('get', '/git/ref/heads/main').object.sha, old = gh('get', '/git/commits/' + base);
     var t = gh('post', '/git/trees', { base_tree: old.tree.sha, tree: tree });
+    if (t.sha !== old.tree.sha) prop_('PUBLISHES', JSON.stringify(json_(prop_('PUBLISHES'), []).concat(Date.now()).slice(-12)));
     if (t.sha !== old.tree.sha) gh('patch', '/git/refs/heads/main', { sha: gh('post', '/git/commits', { message: 'Website content updated from the admin page', tree: t.sha, parents: [base] }).sha });
     if (Object.keys(sent).length) lockDo_(function () { for (var k in sent) update_('Files', find_('Files', 'id', k), { link: links[k] }); c.remove('content'); });
     prop_('LAST_HASH', hash); prop_('PUBLISH_ERROR', null); prop_('PUBLISHED_AT', now_());
     return t.sha === old.tree.sha ? { same: true } : { done: true };
   } catch (e) {
-    prop_('DIRTY', '1'); prop_('PUBLISH_ERROR', String(e.message || e).slice(0, 300));
+    prop_('DIRTY', Date.now()); prop_('PUBLISH_ERROR', String(e.message || e).slice(0, 300));
     if (now) fail_('The public copy was not updated. ' + String(e.message || e).slice(0, 200), 'PUBLISH');
     return { error: true };
   } finally { c.remove('publishing'); }
@@ -3458,34 +3534,76 @@ function logout_(d, user, req) { prop_('ses_' + sha_(req.token), null); return {
 function mail_(to, subject, type, payload) {
   insert_('Outbox', [{ id: uid_().slice(0, 16), created: now_(), to: to, subject: subject, type: type, payload: JSON.stringify(payload), status: 'queued', tries: 0 }]);
 }
-function message_(d, user) {
-  var subject = text_(d.subject, 150, 'Subject', true), body = text_(d.body, 5000, 'Message', true), ok = {}, to = {};
-  rows_('Registrations').forEach(function (r) { if (r.status === 'confirmed' && (d.eventId === '*' || r.eventId === d.eventId)) ok[r.regId] = 1; });
-  rows_('Entries').forEach(function (e) { if (ok[e.regId]) to[e.email] = 1; });
-  var list = Object.keys(to);
-  if (!list.length) fail_('No confirmed participants to write to.');
-  insert_('Outbox', list.map(function (em) { return { id: uid_().slice(0, 16), created: now_(), to: em, subject: subject, type: 'note', payload: JSON.stringify({ title: subject, text: body }), status: 'queued', tries: 0 }; }));
-  log_(user.email, 'Message sent', d.eventId, list.length + ' people: ' + subject);
-  return { count: list.length };
+var BLOBS = {};                                               // a photo is read from Drive once, not once for every person
+function blob_(id) { return BLOBS[id] || (BLOBS[id] = DriveApp.getFileById(id).getBlob()); }
+function letter_(q, name) {                                   // the words, photos, video and button of a message
+  var t = esc_(q.text).replace(/\{name\}/g, esc_(name || 'there')).replace(/https:\/\/[^\s<]+/g, function (u) { return '<a href="' + u + '" style="color:' + settings_().colorMain + '">' + u + '</a>'; }).replace(/\n/g, '<br>'), pic = ' width="512" style="display:block;width:100%;max-width:512px;height:auto;border:0;border-radius:10px;margin:0 0 16px"';
+  var yt = q.video ? /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/|live\/))([\w\-]{11})/.exec(q.video) : null, th = q.thumb ? 'cid:v' : yt ? 'https://img.youtube.com/vi/' + yt[1] + '/hqdefault.jpg' : '';
+  return (q.images || []).map(function (id, i) { return '<img src="cid:m' + i + '" alt="' + esc_(q.alt || 'Photo') + '"' + pic + '>'; }).join('') + '<p style="margin:0 0 16px">' + t + '</p>' +
+    (q.video ? (th ? '<a href="' + esc_(q.video) + '"><img src="' + th + '" alt="Watch the video"' + pic + '></a>' : '') + link_(q.video, 'Watch the video') : '') + (q.link ? link_(q.link, q.label || 'Open') : '') + (q.pdf ? '<p>A file is attached to this email.</p>' : '');
 }
+function letterIn_(d) {                                       // checks everything an admin typed or uploaded
+  var file = function (id, kind, label) { if (!id) return ''; var f = find_('Files', 'id', id); if (!f || f.access !== 'mail' || f.mime.indexOf(kind) < 0) fail_(label + ' was not uploaded correctly. Please add it again.'); return f.id; };
+  return { subject: text_(d.subject, 150, 'Subject', true), q: { text: text_(d.body, 5000, 'Message', true), images: (d.images || []).slice(0, 4).map(function (x) { return file(x, 'image/', 'A photo'); }), video: url_(d.video, 'Video link'), thumb: file(d.thumb, 'image/', 'The video picture'), pdf: file(d.pdf, 'pdf', 'The PDF'), link: url_(d.link, 'Button link'), label: text_(d.label, 40, 'Button words') } };
+}
+function audience_(d, user) {                                 // email -> name
+  var to = {}, ok = {}, who = d.who || 'confirmed', all = !d.eventId || d.eventId === '*', pick = {};
+  if (who === 'me') { to[user.email] = user.name; return to; }
+  if (who === 'staff') { rows_('Staff').forEach(function (s) { to[s.email] = s.name; }); return to; }
+  if (who === 'chosen') (d.ids || []).slice(0, 5000).forEach(function (i) { pick[i] = 1; });
+  rows_('Registrations').forEach(function (r) { if ((all || r.eventId === d.eventId) && (who === 'unpaid' ? r.status === 'unpaid' || r.status === 'rejected' : who === 'chosen' ? true : r.status === 'confirmed')) ok[r.regId] = 1; });
+  rows_('Entries').forEach(function (e) {
+    if (who === 'chosen' ? !pick[e.entryId] : !ok[e.regId]) return;
+    if ((who === 'entered' && !e.verifiedAt) || (who === 'absent' && e.verifiedAt)) return;
+    if (e.email && !to[e.email]) to[e.email] = e.name;
+  });
+  return to;
+}
+function message_(d, user) {
+  var l = letterIn_(d), to = audience_(d, user), list = Object.keys(to), after = '', test = d.who === 'me';
+  if (!list.length) fail_('Nobody matches this choice, so no email was sent.');
+  if (d.after) { var t = new Date(d.after + ':00+05:30'); if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(d.after) || isNaN(t.getTime())) fail_('Choose a correct time.'); if (t.getTime() < Date.now() - 60000) fail_('That time has already passed.'); after = t.toISOString(); }
+  var ev = d.eventId && d.eventId !== '*' ? find_('Events', 'id', d.eventId) : null, id = uid_().slice(0, 12);
+  var words = { confirmed: 'Confirmed people', entered: 'People who entered', absent: 'Confirmed, not entered yet', unpaid: 'Registration not finished', chosen: 'Chosen people', staff: 'Admins and leads', me: 'Test to ' + user.name }[d.who || 'confirmed'];
+  insert_('Messages', [{ id: id, created: now_(), who: user.name, audience: words + (ev ? ', ' + ev.name : ''), subject: l.subject, payload: JSON.stringify(l.q), after: after, total: list.length, status: test ? 'test' : after ? 'later' : 'sent' }]);
+  insert_('Outbox', list.map(function (em) { return { id: uid_().slice(0, 16), created: now_(), to: em, subject: l.subject, type: 'msg', payload: JSON.stringify({ batch: id, name: to[em] }), status: 'queued', tries: 0, batch: id, after: after }; }));
+  if (!test) log_(user.email, after ? 'Message planned' : 'Message sent', words + (ev ? ', ' + ev.name : ''), list.length + ' people: ' + l.subject);
+  return { count: list.length, id: id };
+}
+function cancelMessage_(d, user) {
+  var b = find_('Messages', 'id', String(d.id || '')), n = 0; if (!b) fail_('Message not found.');
+  rows_('Outbox').forEach(function (m) { if (m.batch === b.id && m.status === 'queued') { update_('Outbox', m, { status: 'skipped' }); n++; } });
+  if (!n) fail_('This message has already gone out.');
+  update_('Messages', b, { status: 'cancelled' }); log_(user.email, 'Message stopped', b.audience, n + ' emails not sent: ' + b.subject);
+  return { count: n };
+}
+function mailFile_(d, user) {
+  var id = saveFile_(d.data, text_(d.name, 120, 'File name', true), 'mail', ['image/jpeg', 'image/png', 'application/pdf', 'video/mp4', 'video/quicktime', 'video/webm'], /^data:video/.test(String(d.data).slice(0, 20)) ? 25 : 8);
+  MEMO = {}; return { id: id, link: find_('Files', 'id', id).link };
+}
+function mailPreview_(d) { var l = letterIn_(d); return { html: shell_(l.subject, letter_(l.q, 'Asha Rao')) }; }
 function retryMail_(d, user) {
   var n = 0;
   rows_('Outbox').forEach(function (m) { if (m.status === 'failed' && (!d.id || d.id === m.id)) { update_('Outbox', m, { status: 'queued', tries: 0, error: '' }); n++; } });
   return { count: n };
 }
 function lockDo_(fn) {
+  if (MEMO.locked) return fn();
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return null;
-  try { MEMO = {}; return fn(); } finally { SpreadsheetApp.flush(); lock.releaseLock(); }
+  try { MEMO = { locked: true }; return fn(); } finally { written_(); MEMO.locked = false; lock.releaseLock(); }
 }
 function sendQueue_(max) {
+  if (prop_('MAIL_IDLE') === ver_('Outbox')) return 0;          // nothing is waiting, and nothing was added since
   var left = MailApp.getRemainingDailyQuota() - MAIL_RESERVE, stop = Date.now() + 240000, sent = 0;
   while (sent < max && left > 0 && Date.now() < stop) {
     var batch = lockDo_(function () {
       rows_('Outbox').forEach(function (m) {                  // a run that died half way: ask a person, never mail twice blindly
         if (m.status === 'sending' && Date.now() - new Date(m.sentAt).getTime() > 900000) update_('Outbox', m, { status: 'failed', error: 'Stopped half way. It may have been sent.' });
       });
-      return rows_('Outbox').filter(function (m) { return m.status === 'queued'; }).slice(0, Math.min(10, left, max - sent))
+      if (!rows_('Outbox').some(function (m) { return m.status === 'queued' || m.status === 'sending'; })) { prop_('MAIL_IDLE', ver_('Outbox')); return []; }
+      var at = now_();
+      return rows_('Outbox').filter(function (m) { return m.status === 'queued' && (!m.after || m.after <= at); }).slice(0, Math.min(10, left, max - sent))
         .map(function (m) { update_('Outbox', m, { status: 'sending', sentAt: now_() }); return clean_(m); });
     });
     if (!batch || !batch.length) break;
@@ -3509,15 +3627,19 @@ function sendQueue_(max) {
   return sent;
 }
 
+function logoUrl_(key, file) { var u = settings_().siteUrl || SITE_LINK, own = json_(settings_().words, {})[key], l = own ? links_()[own] || own : ''; return (/^(data|img)\//.test(l) ? u + l : /^https:/.test(l) ? l : u + 'img/' + file); }
+// Every email uses this: both logos, and the colours chosen for the website.
 function shell_(title, inner) {
-  var s = settings_();
-  return '<div style="background:' + s.colorLight + ';padding:20px 10px;font-family:Arial,Helvetica,sans-serif;color:#2b1420;font-size:16px;line-height:1.5"><div style="max-width:560px;margin:0 auto;background:#fff">' +
-    '<div style="background:' + s.colorMain + ';color:#fff;padding:20px 24px;font-size:20px;font-weight:bold">' + esc_(s.festName) + '</div><div style="padding:22px 24px"><h2 style="margin:0 0 12px;font-size:22px;color:' + s.colorMain + '">' + esc_(title) + '</h2>' + inner +
-    '</div><div style="padding:14px 24px;background:' + s.colorLight + ';font-size:13px">Questions? Write to ' + esc_(s.contactEmail) + '. We never ask for your UPI PIN, OTP or password.</div></div></div>';
+  var s = settings_(), w = json_(s.words, {}), m = s.colorMain, pale = mix_(s.colorLight, 255, .45);
+  return '<div style="background:' + s.colorLight + ';padding:20px 10px;font-family:Arial,Helvetica,sans-serif;color:#2b1420;font-size:16px;line-height:1.5"><div style="max-width:560px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden">' +
+    '<div style="background:' + m + ';color:#fff;border-bottom:4px solid ' + s.colorAccent + '"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="padding:18px 24px 6px"><img src="' + esc_(logoUrl_('imgGitam', 'mail-gitam.png')) + '" height="44" alt="GITAM" style="height:44px;width:auto;border:0;font-weight:bold;color:#fff"></td><td align="right" style="padding:18px 24px 6px"><img src="' + esc_(logoUrl_('imgIete', 'mail-iete.png')) + '" height="52" alt="IETE" style="height:52px;width:auto;border:0;font-weight:bold;color:#fff"></td></tr></table>' +
+    '<div style="padding:6px 24px 18px;font-size:24px;font-weight:bold">' + esc_(s.festName) + '</div></div><div style="padding:24px"><h2 style="margin:0 0 12px;font-size:22px;line-height:1.25;color:' + m + '">' + esc_(title) + '</h2>' + inner +
+    '</div><div style="padding:16px 24px;background:' + pale + ';font-size:13px;color:#4a3039">Questions? Write to <a href="mailto:' + esc_(s.contactEmail) + '" style="color:' + m + '">' + esc_(s.contactEmail) + '</a>. We never ask for your UPI PIN, OTP or password.<br><br><b>' + esc_(w.footer || CHAPTER) + '</b><br>' + esc_(w.address || ADDRESS) + '</div></div></div>';
 }
-function line_(k, v) { return v ? '<tr><td style="padding:5px 14px 5px 0;color:#7a5a68;vertical-align:top">' + esc_(k) + '</td><td style="padding:5px 0"><b>' + esc_(v) + '</b></td></tr>' : ''; }
+function link_(url, label) { return '<p style="margin:18px 0"><a href="' + esc_(url) + '" style="background:' + settings_().colorMain + ';color:#fff;padding:13px 22px;text-decoration:none;font-weight:bold;display:inline-block;border-radius:8px">' + esc_(label) + '</a></p>'; }
+function line_(k, v) { return v ? '<tr><td style="padding:5px 14px 5px 0;color:#6b5059;vertical-align:top">' + esc_(k) + '</td><td style="padding:5px 0"><b>' + esc_(v) + '</b></td></tr>' : ''; }
 function day_(iso) { if (!iso) return ''; var p = iso.slice(0, 10).split('-'); return Number(p[2]) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][p[1] - 1] + ' ' + p[0]; }
-function button_(hash, label) { var u = settings_().siteUrl; return u ? '<p style="margin:18px 0"><a href="' + esc_(u + '#' + hash) + '" style="background:' + settings_().colorMain + ';color:#fff;padding:12px 20px;text-decoration:none;font-weight:bold;display:inline-block">' + esc_(label) + '</a></p>' : ''; }
+function button_(hash, label) { var u = settings_().siteUrl; return u ? link_(u + '#' + hash, label) : ''; }
 
 function build_(m) {
   var p = json_(m.payload, {}), s = settings_();
@@ -3531,6 +3653,12 @@ function build_(m) {
   else if (m.type === 'refunded') out.htmlBody = shell_('Refund update', hi + '<p>' + esc_(r.note) + '</p>' + facts + '<p>This registration is now closed and its pass does not work for this event.</p>');
   else if (m.type === 'cancelled') out.htmlBody = shell_('Registration cancelled', hi + '<p><b>Reason:</b> ' + esc_(r.note) + '</p>' + facts);
   else if (m.type === 'note') out.htmlBody = shell_(p.title, '<p>' + esc_(p.text).replace(/\n/g, '<br>') + '</p>');
+  else if (m.type === 'msg') {
+    var b = find_('Messages', 'id', p.batch), q = json_(b && b.payload, {}); if (!b || b.status === 'cancelled') return null;
+    out.htmlBody = shell_(b.subject, letter_(q, p.name)); out.inlineImages = {};
+    (q.images || []).forEach(function (id, i) { out.inlineImages['m' + i] = blob_(id); }); if (q.thumb) out.inlineImages.v = blob_(q.thumb);
+    if (q.pdf) out.attachments = [blob_(q.pdf)];
+  }
   else if (m.type === 'cert') {
     out.htmlBody = shell_('Your certificate', '<p>Hi ' + esc_(p.name) + ',</p><p>Thank you for taking part in <b>' + esc_(p.event) + '</b>. Your certificate is attached.</p>' + (p.test ? '<p>This is a test. No participant received it.</p>' : '<p>Certificate number: <b>' + esc_(p.certId) + '</b></p>' + button_('cert-' + p.certId, 'Check this certificate online')));
     out.attachments = [DriveApp.getFileById(p.file).getBlob()];
@@ -3540,7 +3668,7 @@ function build_(m) {
     out.inlineImages = { qr: qrBlob_('I2R' + person.token) };
     out.htmlBody = shell_(p.title || 'Your entry pass', '<p>Hi ' + esc_(list[0].entry.name) + ',</p><p>Show this QR code at the entry of each event. It is one pass for all your events. Do not share it: each event lets it in only once.</p><p style="text-align:center"><img src="cid:qr" width="240" height="240" alt="Your QR pass"></p>' +
       list.map(function (x) {
-        return '<div style="background:#f6efe6;padding:12px 16px;margin:0 0 10px"><b style="font-size:17px">' + esc_(x.event.name) + '</b><table style="border-collapse:collapse">' + line_('Ticket', x.entry.ticket || 'Payment being checked') + line_('Team', x.reg.teamName) +
+        return '<div style="background:' + mix_(s.colorLight, 255, .45) + ';border-left:4px solid ' + s.colorAccent + ';padding:12px 16px;margin:0 0 10px"><b style="font-size:17px">' + esc_(x.event.name) + '</b><table style="border-collapse:collapse">' + line_('Ticket', x.entry.ticket || 'Payment being checked') + line_('Team', x.reg.teamName) +
           line_('Date', [day_(x.event.date), x.event.time].filter(String).join(', ')) + line_('Venue', x.event.venue) + '</table>' + (x.reg.status === 'confirmed' && x.event.whatsapp ? '<a href="' + esc_(x.event.whatsapp) + '">Join the WhatsApp group</a>' : '') + '</div>';
       }).join('') + button_('pass-' + person.token, 'Open my pass online') + (p.receipt ? '<p>Your payment receipt is attached.</p>' : ''));
     if (p.receipt && r) out.attachments = [receipt_(r, ev)];
@@ -3553,7 +3681,7 @@ function qrBlob_(text) {
 }
 function receipt_(r, ev) {
   var row = function (k, v) { return v ? '<tr><td style="padding:8px 30px 8px 0;color:#666">' + esc_(k) + '</td><td style="padding:8px 0"><b>' + esc_(v) + '</b></td></tr>' : ''; };
-  var html = '<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;font-size:14px"><div style="background-color:' + settings_().colorMain + ';color:#ffffff;padding:24px"><div style="font-size:24px;font-weight:bold">' + esc_(settings_().festName) + '</div><div>IETE Student Chapter, GITAM (Deemed to be University), Visakhapatnam</div></div>' +
+  var html = '<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;font-size:14px"><div style="background-color:' + settings_().colorMain + ';color:#ffffff;padding:24px"><div style="font-size:24px;font-weight:bold">' + esc_(settings_().festName) + '</div><div>' + esc_(CHAPTER) + '</div><div>' + esc_(ADDRESS) + '</div></div>' +
     '<h1 style="font-size:22px;margin:28px 0 10px">Payment receipt</h1><table>' + row('Receipt number', r.receiptNo) + row('Date', day_(Utilities.formatDate(new Date(r.decidedAt), TZ, 'yyyy-MM-dd'))) + row('Received from', r.leaderName) + row('Registration', r.regId) + row('Event', ev.name) +
     row('Team', r.teamName ? r.teamName + ' (' + r.people + ' members)' : '') + row('Paid by', r.payId ? 'Online (Razorpay)' : r.utr ? 'UPI' : r.note.replace('Added by admin. ', '')) + row('Payment ID', r.payId) + row('UTR', r.utr) + '</table><div style="font-size:26px;font-weight:bold;margin:24px 0">Rs ' + esc_(r.amount) + '</div><p style="color:#666">For questions write to ' + esc_(settings_().contactEmail) + '. This receipt was made by computer and needs no signature.</p></body></html>';
   return Utilities.newBlob(html, 'text/html', 'receipt.html').getAs('application/pdf').setName('Receipt-' + r.regId + '.pdf');
@@ -3567,8 +3695,8 @@ function tick() {
   var minute = new Date().getMinutes();
   if (minute % 5 === 0) { sweepOrders_(minute === 0 ? 72 : 3); MEMO = {}; }
   if (prop_('GITHUB_TOKEN')) {                                // GitHub asks for at most 10 updates an hour
-    var ago = Date.now() - Number(prop_('LAST_PUBLISH') || 0);
-    if ((prop_('DIRTY') && ago > 7 * 60000) || (prop_('DIRTY_SEATS') && ago > 30 * 60000)) publish_(false);
+    var t = Date.now(), ago = t - Number(prop_('LAST_PUBLISH') || 0), hour = json_(prop_('PUBLISHES'), []).filter(function (x) { return t - x < 3600000; }).length;
+    if ((prop_('DIRTY') && t - Number(prop_('DIRTY')) > 40000 && (hour < 8 || ago > 10 * 60000)) || (prop_('DIRTY_SEATS') && ago > 30 * 60000)) publish_(false);
   }
   MEMO = {};
   var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'), time = Utilities.formatDate(new Date(), TZ, 'HH:mm');
@@ -3619,6 +3747,9 @@ function setup() {
     }
     if (sh.getLastRow() === 0) { sh.getRange(1, 1, 1, head.length).setNumberFormat('@').setValues([head]); sh.setFrozenRows(1); }
   }
+  var heads = {}; for (var hn in TABLES) heads[hn] = b.getSheetByName(hn).getDataRange().getDisplayValues()[0]; prop_('HEADS', JSON.stringify(heads));
+  for (var vn in TABLES) CacheService.getScriptCache().remove('v_' + vn);
+  MEMO = {}; b = book_();
   var first = b.getSheetByName('Sheet1'); if (first) b.deleteSheet(first);
   if (!rows_('Staff').length) insert_('Staff', [{ email: Session.getEffectiveUser().getEmail().toLowerCase(), name: 'IETE admin', role: 'admin', events: '', added: now_() }]);
   if (!rows_('Events').length) insert_('Events', SEED_EVENTS.map(function (e, i) {
